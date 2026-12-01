@@ -2,7 +2,7 @@
 
 import asyncio
 import sys
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from uuid import uuid4
 
 import psycopg
@@ -11,7 +11,7 @@ from aiohttp import ClientSession
 from aiohttp.test_utils import TestServer
 
 from clinic_management.api.platform import PREFIX
-from clinic_management.bootstrap.platform import build_app
+from clinic_management.bootstrap.platform import PublicationDemand, build_app
 from clinic_management.bootstrap.serve import FeatureAdapters, application, main, measure
 from clinic_management.infrastructure.persistence.postgres import Database
 from tests.verification.test_platform_storage import actor
@@ -119,3 +119,26 @@ def test_listener_composition() -> None:
         pytest.raises(SystemExit),
     ):
         main()
+
+
+def test_publication_activity() -> None:
+    """Wake on subscription and successful writes; drain batches without idle polling."""
+
+    async def verify() -> None:
+        """Ensure disconnect cleanup and preserve the idle wakeup."""
+        demand = PublicationDemand()
+        request = Mock(path=PREFIX + "/events", method="GET")
+        handler = AsyncMock()
+        await demand.activity(request, handler)
+        assert demand.subscribers == 0 and demand.wakeup.is_set()
+        await demand.wait(False)
+        assert not demand.wakeup.is_set()
+        request.path = PREFIX + "/payments"
+        request.method = "POST"
+        handler.return_value.status = 200
+        await demand.activity(request, handler)
+        assert demand.wakeup.is_set()
+        await demand.wait(True)
+        assert not demand.wakeup.is_set()
+
+    asyncio.run(verify())

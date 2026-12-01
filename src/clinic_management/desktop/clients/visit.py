@@ -56,7 +56,7 @@ class VisitClient:
         version: int | None = None,
     ) -> dict[str, object]:
         """Apply bounded retries to safe reads and reconcile keyed writes on response loss."""
-        if method not in {"GET", "POST", "PATCH"} or (method == "GET") != (key is None):
+        if not self.retry.allows_retry(method, key is not None):
             raise ValueError("Invalid method or command key")
         # Serialize once so mutations by another task cannot change a replay.
         import json

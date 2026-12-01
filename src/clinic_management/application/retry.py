@@ -39,6 +39,13 @@ class RetryPolicy:
             * jitter_sample
         )
 
+    @staticmethod
+    def allows_retry(operation: str, has_idempotency_key: bool) -> bool:
+        """Allow a supported read or a mutation carrying its original command key."""
+        return (operation == "GET" and not has_idempotency_key) or (
+            operation in {"POST", "PATCH"} and has_idempotency_key
+        )
+
     async def run[T](
         self,
         call: Callable[[UUID | None], Awaitable[T]],

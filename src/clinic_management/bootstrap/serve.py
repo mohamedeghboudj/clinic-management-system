@@ -74,6 +74,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument(
+        "--behind-tls-proxy",
+        action="store_true",
+        help="Private service listener behind a managed HTTPS/WSS ingress",
+    )
     parser.add_argument("--cert")
     parser.add_argument("--key")
     parser.add_argument(
@@ -87,7 +92,7 @@ def main() -> None:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(options.cert, options.key)
-    elif options.host not in {"localhost", "127.0.0.1", "::1"}:
+    elif options.host not in {"localhost", "127.0.0.1", "::1"} and not options.behind_tls_proxy:
         parser.error("A network-facing listener requires TLS")
     peers = import_module(options.adapters).adapters() if options.adapters else None
     if peers is not None and not isinstance(peers, FeatureAdapters):

@@ -9,7 +9,7 @@ from uuid import UUID
 import psycopg
 from aiohttp import web
 
-from clinic_management.api.platform import Observe, Resolver, make_app
+from clinic_management.api.platform import PREFIX, Handler, Observe, Resolver, make_app
 from clinic_management.application.contracts.health import ComponentHealth, HealthStatus
 from clinic_management.application.contracts.visit import CommandReceipt
 from clinic_management.application.gateway import ConnectedGateway, Visible
@@ -21,6 +21,39 @@ from clinic_management.infrastructure.persistence.receipts import (
     receipt_from,
 )
 from clinic_management.infrastructure.realtime.outbox import dispatch, read_batch, watermark
+
+
+class PublicationDemand:
+    """Poll quickly with connected desktops and let an idle service sleep between checks."""
+
+    def __init__(self) -> None:
+        """Start with no subscribers and no pending local wakeup."""
+        self.subscribers = 0
+        self.wakeup = asyncio.Event()
+
+    @web.middleware
+    async def activity(self, request: web.Request, handler: Handler) -> web.StreamResponse:
+        """Wake the worker on subscription or after a successful feature mutation."""
+        if request.path == PREFIX + "/events":
+            self.subscribers += 1
+            self.wakeup.set()
+            try:
+                return await handler(request)
+            finally:
+                self.subscribers -= 1
+        response = await handler(request)
+        if request.method in {"POST", "PATCH"} and response.status == 200:
+            self.wakeup.set()
+        return response
+
+    async def wait(self, full: bool) -> None:
+        """Drain full batches immediately and wake promptly on local activity."""
+        if not full:
+            try:
+                await asyncio.wait_for(self.wakeup.wait(), 0.5 if self.subscribers else 30)
+            except TimeoutError:
+                pass
+        self.wakeup.clear()
 
 
 def build_app(
@@ -60,10 +93,13 @@ def build_app(
             return receipt_from(row) if row else None
 
     worker_ok = asyncio.Event()
+    demand = PublicationDemand()
     gateway = ConnectedGateway(
         health, lookup, visible, partial(watermark, runtime), partial(read_batch, runtime)
     )
     app = make_app(gateway, identity, features, observe=observe)
+
+    app.middlewares.append(demand.activity)
 
     async def publisher() -> None:
         """Drain committed work in batches, backing off on transient database failures."""
@@ -76,7 +112,7 @@ def build_app(
             except DependencyUnavailableError, psycopg.Error:
                 worker_ok.clear()
                 count = 0
-            await asyncio.sleep(0 if count == 100 else 0.5)
+            await demand.wait(count == 100)
 
     async def lifecycle(_app: web.Application) -> AsyncIterator[None]:
         """Own the dispatch task across application startup and shutdown."""
