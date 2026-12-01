@@ -8,15 +8,26 @@ The ordered SQL files in [the migration directory](../../supabase/migrations/) a
 
 Keep `clinic_app` out of the Data API's exposed schemas. The client roles have no schema access. The runtime group has per-clinic RLS on tenant tables. Permissions for append-only records permit insertion and authorized reads. Staff-role and permission dictionaries contain global code names. Person and account views also require a tenant link. Field and assignment authorization still runs in the Python application.
 
-Create two distinct server logins through a secure provisioning session. Grant one membership in `clinic_runtime` and the other membership in `clinic_dispatch`. Neither login should own objects, create roles, bypass RLS or inherit the other group. Supply server secrets through the host. Never configure either login on a desktop. Disable public Auth signup for staff installations. Supply initial staff membership and grants through the approved identity provisioning procedure.
+The Paris development database already has separate runtime and publisher logins. Public staff signup is disabled. Provision invited synthetic users and matching account, membership and role records for staff tests.
 
-## Start the shared service
+## Connect a desktop
 
-1. From an activated Python 3.14 environment, install the locked environment with `python -m pip install --require-hashes -r requirements-dev.txt`, then install the package with `python -m pip install --no-deps --no-build-isolation -e .`.
-2. Set server-only `DATABASE_URL` (runtime), `DISPATCH_DATABASE_URL` (publisher), `ENVIRONMENT`, `LOG_LEVEL`, `CONNECT_TIMEOUT_SECONDS`, `TOKEN_ISSUER`, `TOKEN_AUDIENCE` and `SIGNING_KEY`. See the existing server settings contract. Both PostgreSQL URLs must use `sslmode=verify-full` with the appropriate CA and hostname. Use the Session pooler when the host needs IPv4. A missing secret must stop startup. The platform never signs user tokens.
-3. For a loopback smoke test run `python -m clinic_management.bootstrap.serve`. A TLS proxy can forward requests and WebSocket upgrades to this loopback listener. For a LAN listener supply the server certificate, key and a host/IP matching the certificate. For example, use `python -m clinic_management.bootstrap.serve --host <LAN-IP> --port 8443 --cert <certificate-chain> --key <private-key>`. Both desktops must trust the certificate issuer. On a managed web service that terminates TLS and isolates the container port, start the private listener with `python -m clinic_management.bootstrap.serve --behind-tls-proxy --host 0.0.0.0 --port "$PORT"`. This option relies on the provider enforcing HTTPS/WSS at ingress.
-4. Request `GET /api/v1/health/ready`. HTTP 200 means the platform can query the migrated database with scoped credentials and the publisher has completed a check. HTTP 503 means a dependency is unavailable. In platform-only mode private routes return 503 after bearer/clinic validation until the identity and feature adapters are installed.
-5. Set each desktop's `API_BASE_URL` to the same HTTPS URL, including `/api/v1`. Authenticate each workstation separately. After opening the event socket or reconnecting, reload permitted views. No database URL or server secret belongs in desktop settings.
+1. Use the six public values in the [desktop environment example](../../.env.example). The API base is `https://clinic-management-system-a5zx.onrender.com/api/v1`. Supply these settings to the desktop process. A publishable key identifies the Auth project. Staff privileges come from a verified user session and clinic membership.
+2. From the activated project environment, run `python -m scripts.check_hosted_platform`. It checks public readiness and protected HTTP and WebSocket access without using any credentials. Allow time for a sleeping development instance to start.
+3. Sign in with an invited synthetic staff account when the identity adapter is deployed. Send its short-lived bearer token and verified clinic selection on staff requests and the WebSocket upgrade. Refetch authorized views after connecting or reconnecting.
+4. Implement in your own feature branch using the fixed ports and fixtures. To exercise the concrete platform before PR #54 merges, combine its branch with yours in a disposable integration branch. A push to a feature branch does not publish a new workflow to the shared endpoint. Integrate reviewed adapters, then deploy the selected revision and test from two networks.
+
+## Operate the shared service
+
+Render serves the shared Python API; Supabase hosts staff Auth and private PostgreSQL. Configure Render from the repository root with Python 3.14.10, build command `python -m pip install .`, health path `/api/v1/health/ready`, and start command:
+
+```sh
+python -m clinic_management.bootstrap.serve --behind-tls-proxy --host 0.0.0.0 --port "$PORT"
+```
+
+Render terminates HTTPS/WSS at its ingress. The current platform supports readiness while the peer adapters are being assembled. Configure `--adapters <installed.module>` only when that module exports the reviewed bundle described below. After PR #54 merges, select the reviewed main commit in Render and verify the public smoke check again.
+
+Keep `DATABASE_URL` and `DISPATCH_DATABASE_URL` in the service's secrets. Both use the Supabase session pooler with `sslmode=verify-full` and `sslrootcert=/etc/secrets/supabase-ca.crt`. Supply that CA in Render Secret Files. Other server settings are `ENVIRONMENT=development`, `LOG_LEVEL=INFO`, `CONNECT_TIMEOUT_SECONDS=8`, the project's Auth URL with `/auth/v1` as `TOKEN_ISSUER`, `TOKEN_AUDIENCE=authenticated`, and the private `SIGNING_KEY` required by server settings. The platform-only process never signs staff tokens. Migration authority is separate from both application logins. Restrict deployment and recovery credentials to designated operators. Record a verified recovery copy in the team's secret manager before retiring the existing encrypted copy.
 
 ## Integrate the feature adapters
 
