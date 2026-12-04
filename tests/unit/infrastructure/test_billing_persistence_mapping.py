@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from decimal import Decimal
+from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
@@ -32,6 +33,8 @@ from clinic_management.infrastructure.persistence.billing.numbering import (
     issuance_year,
 )
 from clinic_management.infrastructure.persistence.billing.payment import PostgresPaymentRepository
+from clinic_management.infrastructure.persistence.billing.platform import bind_billing_repositories
+from clinic_management.infrastructure.persistence.transaction import Repositories
 from tests.support.billing_fixtures import (
     CASHIER_ID,
     CLINIC_ID,
@@ -180,6 +183,35 @@ def reversal_row() -> tuple[object, ...]:
         CASHIER_ID,
         UUID(int=71),
     )
+
+
+def test_billing_binder_replaces_only_shared_billing_slots() -> None:
+    """The M5 binder keeps peer repositories and one supplied connection."""
+    connection = FakeConnection([])
+    peer = Mock()
+    peer.return_value = Repositories(
+        persons=Mock(),
+        patients=Mock(),
+        staff=Mock(),
+        clinics=Mock(),
+        rooms=Mock(),
+        appointments=Mock(),
+        clinical=Mock(),
+        catalog=Mock(),
+        invoices=Mock(),
+        payments=Mock(),
+        numbers=Mock(),
+        billing_source=Mock(),
+    )
+
+    bound = bind_billing_repositories(peer)(connection, CLINIC_ID)  # type: ignore[arg-type]
+
+    peer.assert_called_once_with(connection, CLINIC_ID)
+    assert bound.persons is peer.return_value.persons
+    assert isinstance(bound.invoices, PostgresInvoiceRepository)
+    assert isinstance(bound.payments, PostgresPaymentRepository)
+    assert bound.invoices._connection is connection
+    assert bound.payments._connection is connection
 
 
 def test_invoice_add_inserts_lines_in_order() -> None:

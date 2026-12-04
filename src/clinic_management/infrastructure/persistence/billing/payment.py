@@ -8,7 +8,7 @@ from clinic_management.application.ports.billing import PaymentRepository
 from clinic_management.domain.billing.payment import Payment
 from clinic_management.domain.billing.reversal import PaymentReversal
 from clinic_management.infrastructure.persistence.billing._db import (
-    DbConnection,
+    DbConnectionLike,
     execute,
     fetch_all,
     fetch_one,
@@ -22,7 +22,7 @@ from clinic_management.infrastructure.persistence.billing._mapping import (
 class PostgresPaymentRepository(PaymentRepository):
     """Persist immutable clinic-scoped payments and reversals."""
 
-    def __init__(self, connection: DbConnection) -> None:
+    def __init__(self, connection: DbConnectionLike) -> None:
         """Bind the repository to a caller-owned active transaction.
 
         Args:

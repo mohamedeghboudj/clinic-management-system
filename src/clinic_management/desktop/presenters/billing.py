@@ -18,6 +18,7 @@ class InvoicePresentation:
     number: str | None
     status: str
     total: str
+    paid: str
     outstanding: str
     settlement: str
     version: int
@@ -48,6 +49,7 @@ class BillingPresenter:
             number=summary.number,
             status=summary.status.value,
             total=format_money(summary.total, locale),
+            paid=format_money(balance.net_paid, locale),
             outstanding=format_money(balance.outstanding, locale),
             settlement=balance.settlement.value,
             version=summary.version,

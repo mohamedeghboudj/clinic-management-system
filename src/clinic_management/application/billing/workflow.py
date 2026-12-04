@@ -74,6 +74,8 @@ class BillingWorkflowService(BillingWorkflow):
         require_uuid_tuple(service_ids, "invoice.services.invalid")
         request_digest = digest(
             "BillingWorkflow.draft",
+            patient_id,
+            None,
             {
                 "patient_id": str(patient_id),
                 "consultation_id": str(consultation_id),
@@ -116,11 +118,9 @@ class BillingWorkflowService(BillingWorkflow):
         """Allocate an invoice number and issue a draft under optimistic locking."""
         request_digest = digest(
             "BillingWorkflow.issue",
-            {
-                "invoice_id": str(invoice_id),
-                "expected_version": expected_version,
-                "due_on": due_on.isoformat(),
-            },
+            invoice_id,
+            expected_version,
+            {"due_on": due_on.isoformat()},
         )
         with self._transactions(clinic_id=ctx.principal.clinic_id) as tx:
             invoice = tx.invoices.get(ctx.principal.clinic_id, invoice_id)
@@ -167,12 +167,9 @@ class BillingWorkflowService(BillingWorkflow):
         """Record one payment after locking and validating the invoice balance."""
         request_digest = digest(
             "BillingWorkflow.pay",
-            {
-                "invoice_id": str(invoice_id),
-                "amount": money_payload(amount),
-                "method": method.value,
-                "expected_version": expected_version,
-            },
+            invoice_id,
+            expected_version,
+            {"amount": money_payload(amount), "method": method.value},
         )
         with self._transactions(clinic_id=ctx.principal.clinic_id) as tx:
             invoice = tx.invoices.get(ctx.principal.clinic_id, invoice_id)
@@ -226,12 +223,9 @@ class BillingWorkflowService(BillingWorkflow):
         """Reverse an allowed payment amount under the parent invoice lock."""
         request_digest = digest(
             "BillingWorkflow.reverse",
-            {
-                "payment_id": str(payment_id),
-                "amount": money_payload(amount),
-                "reason": reason.strip(),
-                "expected_version": expected_version,
-            },
+            payment_id,
+            expected_version,
+            {"amount": money_payload(amount), "reason": reason.strip()},
         )
         with self._transactions(clinic_id=ctx.principal.clinic_id) as tx:
             payment = payment_by_id(tx.payments, ctx.principal.clinic_id, payment_id)
@@ -340,4 +334,3 @@ class BillingWorkflowService(BillingWorkflow):
             resource_version=version,
             committed_at=self._clock.now(),
         )
-

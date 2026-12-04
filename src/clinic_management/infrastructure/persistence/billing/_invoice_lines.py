@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from clinic_management.domain.billing.invoice import Invoice
-from clinic_management.infrastructure.persistence.billing._db import DbConnection, execute
+from clinic_management.infrastructure.persistence.billing._db import DbConnectionLike, execute
 
 
-def insert_lines(connection: DbConnection, invoice: Invoice) -> None:
+def insert_lines(connection: DbConnectionLike, invoice: Invoice) -> None:
     """Insert ordered immutable line snapshots for an already staged invoice.
 
     Args:

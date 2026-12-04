@@ -132,10 +132,7 @@ class WorkflowReceiptRepository(ReceiptRepository):
         if record is None:
             return None
         if record.operation != operation or record.digest != digest:
-            raise ConflictError(
-                code="IDEMPOTENCY_KEY_REUSED",
-                message_key="payment.idempotency.conflict",
-            )
+            raise ConflictError(code="COMMAND_CONFLICT", message_key="command.key.conflict")
         return record.receipt
 
     def save(self, ctx: CommandContext, receipt: CommandReceipt, *, digest: bytes) -> None:

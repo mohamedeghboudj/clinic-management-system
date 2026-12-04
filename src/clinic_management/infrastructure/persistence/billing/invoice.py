@@ -14,7 +14,7 @@ from clinic_management.domain.billing.balance import calculate_balance
 from clinic_management.domain.billing.invoice import Invoice
 from clinic_management.domain.shared.errors import ConcurrencyError, ValidationError
 from clinic_management.infrastructure.persistence.billing._db import (
-    DbConnection,
+    DbConnectionLike,
     execute,
     execute_returning,
     fetch_all,
@@ -34,7 +34,7 @@ from clinic_management.infrastructure.persistence.billing.payment import Postgre
 class PostgresInvoiceRepository(InvoiceRepository):
     """Persist clinic-scoped invoice aggregates on an existing transaction."""
 
-    def __init__(self, connection: DbConnection) -> None:
+    def __init__(self, connection: DbConnectionLike) -> None:
         """Bind this repository to a caller-owned active database connection.
 
         Args:
@@ -296,6 +296,4 @@ def _decode_cursor(cursor: str | None, *, clinic_id: UUID, patient_id: UUID) -> 
         binascii.Error,
         json.JSONDecodeError,
     ) as exc:
-        raise ValidationError(
-            code="INVALID_VALUE", message_key="paging.cursor.invalid"
-        ) from exc
+        raise ValidationError(code="INVALID_VALUE", message_key="paging.cursor.invalid") from exc

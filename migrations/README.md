@@ -2,14 +2,19 @@
 
 Remote schema migrations begin in Week 2 after the database/adapter ADR; desktops never migrate.
 
-## Revision ownership
+## Authoritative Sprint 2 migration head
 
-`0002_billing.sql` is the M5 billing revision. It depends on the shared foundation
-revision owned by issue #40, which must create the `clinic_app` schema and the
-clinic, patient, service, consultation, membership and command-receipt tables
-with the composite keys referenced by this revision.
+M1 owns the Supabase migration workflow and the current Sprint 2 schema head:
 
-Apply this revision only through the approved isolated remote migration workflow.
-Do not run it against a shared development or production database. The revision
-creates invoice, invoice-line, invoice-counter, payment and payment-reversal
-persistence plus the clinic-scoped indexes used by the billing repositories.
+- `supabase/migrations/20261130211145_clinic_foundation.sql`
+- `supabase/migrations/20261130211329_outbox_publication.sql`
+
+The foundation revision already creates the clinic-scoped `invoice`,
+`invoice_line`, `invoice_counter`, `payment` and `payment_reversal` tables,
+including their foreign keys, constraints, indexes, roles and RLS policies.
+The publication revision adds the durable outbox publication cursor.
+
+The former local `0002_billing.sql` draft was retired because it duplicated the
+M1-owned billing tables. Apply only the ordered Supabase migrations against an
+approved isolated synthetic target. Never apply the old draft or the design SQL
+against shared development or production databases.

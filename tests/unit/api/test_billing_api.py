@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from decimal import Decimal
+from unittest.mock import Mock
 from uuid import UUID
 
+from aiohttp import ClientSession
+from aiohttp.test_utils import TestServer
+
 from clinic_management.api.billing import BillingApi, _error_status
+from clinic_management.api.billing_routes import routes
+from clinic_management.api.platform import make_app
 from clinic_management.application.billing.workflow import BillingWorkflowService
+from clinic_management.application.contracts.health import ComponentHealth, HealthStatus
 from clinic_management.application.contracts.visit import CommandReceipt
+from clinic_management.application.gateway import ConnectedGateway
 from clinic_management.domain.access.enums import Permission
 from clinic_management.domain.billing.balance import BalanceSummary
 from clinic_management.domain.billing.enums import SettlementStatus
@@ -141,9 +150,9 @@ def test_api_maps_stable_domain_errors() -> None:
     assert _error_status(PermissionDeniedError(code="ACCESS", message_key="access.denied")) == 403
     assert _error_status(NotFoundError(code="NOT_FOUND", message_key="resource.missing")) == 404
     assert _error_status(ConflictError(code="CONFLICT", message_key="request.conflict")) == 409
-    assert _error_status(
-        DependencyUnavailableError(code="DOWN", message_key="dependency.down")
-    ) == 503
+    assert (
+        _error_status(DependencyUnavailableError(code="DOWN", message_key="dependency.down")) == 503
+    )
     assert _error_status(ValidationError(code="INVALID_VALUE", message_key="value.invalid")) == 422
 
 
@@ -164,6 +173,42 @@ def test_wire_projection_serializes_money_and_invoice_balance() -> None:
         "currency": "DZD",
     }
     assert _encode_balance(balance)["outstanding"] == {"amount": "600.00", "currency": "DZD"}
+
+
+def test_shared_aiohttp_routes_use_platform_principal_and_correlation() -> None:
+    """Billing routes execute through M1 middleware rather than a second boundary."""
+
+    async def run() -> None:
+        """Exercise the shared app with a synthetic billing route factory."""
+        api = BillingApi(workflow(), CommandReader(None), IDs())
+        who = principal()
+        identity = Mock()
+        identity.resolve_principal.return_value = who
+        healthy = ComponentHealth(
+            component="backend", status=HealthStatus.OK, checked_at=FIXED_TIME, code=None
+        )
+        gateway = ConnectedGateway(
+            lambda: healthy,
+            lambda _principal, _key: None,
+            lambda _principal, _operation, _resource: True,
+            lambda _clinic: 0,
+            lambda _clinic, _after: [],
+        )
+        app = make_app(gateway, identity, routes(api))
+        async with TestServer(app) as server, ClientSession() as session:
+            response = await session.post(
+                server.make_url("/api/v1/invoices"),
+                headers=headers(key=UUID(int=999)),
+                json={
+                    "patient_id": str(PATIENT_ID),
+                    "consultation_id": str(UUID(int=30)),
+                    "service_ids": [str(UUID(int=40)), str(UUID(int=41))],
+                },
+            )
+            assert response.status == 200
+            assert (await response.json())["operation"] == "BillingWorkflow.draft"
+
+    asyncio.run(run())
 
 
 def test_get_command_status_returns_receipt_or_safe_not_found() -> None:

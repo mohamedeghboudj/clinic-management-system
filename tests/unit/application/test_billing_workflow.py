@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from decimal import Decimal
+from typing import cast
 from uuid import UUID
 
 import pytest
 
+from clinic_management.application.billing.platform import (
+    canonical_digest,
+    require_platform_receipt_code,
+    transaction_factory,
+)
 from clinic_management.application.billing.workflow import BillingWorkflowService
 from clinic_management.application.contracts.visit import CommandContext
+from clinic_management.application.ports.visit_transaction import VisitTransaction
 from clinic_management.domain.access.enums import AccessScope, Permission, Role
 from clinic_management.domain.access.grants import RoleGrant
 from clinic_management.domain.access.policy import AccessPolicy
@@ -72,9 +80,7 @@ def service() -> BillingWorkflowService:
     """Build a workflow with deterministic state, clock and identifiers."""
     state = WorkflowState()
     source_fixture = billing_snapshot()
-    source = WorkflowSource(
-        {item.service_id: item for item in source_fixture.service_snapshots}
-    )
+    source = WorkflowSource({item.service_id: item for item in source_fixture.service_snapshots})
     factory = WorkflowFactory(state, source)
     identifiers = SequenceIdGenerator(tuple(UUID(int=value) for value in range(80, 100)))
     return BillingWorkflowService(
@@ -97,6 +103,39 @@ def context(key: int = 500) -> CommandContext:
         key=UUID(int=key),
         correlation_id=UUID(int=key + 1),
     )
+
+
+def test_platform_bridges_cover_digest_conflicts_and_transaction_factory() -> None:
+    """Platform helpers preserve canonical digests and keyword transaction ports."""
+    target = UUID(int=80)
+    body: dict[str, object] = {"amount": "400.00"}
+    expected = digest_factory("BillingWorkflow.pay", str(target), 1, body)
+    assert canonical_digest(digest_factory, "BillingWorkflow.pay", target, 1, body) == expected
+    legacy = ConflictError(code="IDEMPOTENCY_KEY_REUSED", message_key="old.conflict")
+    normalized = require_platform_receipt_code(legacy)
+    assert normalized.code == "COMMAND_CONFLICT"
+    current = ConflictError(code="COMMAND_CONFLICT", message_key="command.key.conflict")
+    assert require_platform_receipt_code(current) is current
+    calls: list[UUID] = []
+
+    def make_transaction(clinic_id: UUID) -> object:
+        """Record the positional transaction factory invocation."""
+        calls.append(clinic_id)
+        return object()
+
+    factory = transaction_factory(cast("Callable[[UUID], VisitTransaction]", make_transaction))
+    result = factory(clinic_id=CLINIC_ID)
+    assert result is not None
+    assert calls == [CLINIC_ID]
+
+
+def digest_factory(
+    operation: str, target: str, version: int | None, body: dict[str, object]
+) -> bytes:
+    """Provide a deterministic digest factory for platform bridge coverage."""
+    from clinic_management.application.contracts.commands import command_digest
+
+    return command_digest(operation, target, version, body)
 
 
 def test_draft_and_issue_stage_snapshot_and_effects() -> None:
@@ -363,5 +402,3 @@ def test_payment_balance_and_reversal_advance_invoice_version() -> None:
     assert after.net_paid.amount == Decimal("300.00")
     assert after.outstanding.amount == Decimal("700.00")
     assert state.lock_sequence[-2:] == ["invoice", "payment"]
-
-

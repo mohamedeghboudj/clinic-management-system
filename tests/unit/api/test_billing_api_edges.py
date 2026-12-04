@@ -146,7 +146,7 @@ def test_scalar_transport_helpers_reject_wrong_shapes() -> None:
         _money({"amount": 1.2, "currency": "DZD"})
     with pytest.raises(ValidationError):
         _method("UNKNOWN")
-    assert _if_match({'If-Match': '"3"'}) == 3
+    assert _if_match({"If-Match": '"3"'}) == 3
     assert _method("CASH") is PaymentMethod.CASH
 
 

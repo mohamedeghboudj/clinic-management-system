@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from decimal import Decimal
 from typing import Protocol, runtime_checkable
 from uuid import UUID
 
+from clinic_management.application.billing.platform import shared_digest
 from clinic_management.application.contracts.visit import (
     CommandContext,
     CommandReceipt,
@@ -272,8 +271,10 @@ def check_version(invoice: Invoice, expected_version: int) -> None:
 
 def require_uuid_tuple(values: tuple[UUID, ...], message_key: str) -> None:
     """Validate a non-empty tuple of UUID service identifiers."""
-    if not isinstance(values, tuple) or not values or any(
-        not isinstance(value, UUID) for value in values
+    if (
+        not isinstance(values, tuple)
+        or not values
+        or any(not isinstance(value, UUID) for value in values)
     ):
         raise ValidationError(code="INVALID_VALUE", message_key=message_key)
 
@@ -285,11 +286,11 @@ def money_payload(value: Money) -> dict[str, str]:
     return {"amount": format(value.amount, "f"), "currency": value.currency}
 
 
-def digest(operation: str, payload: dict[str, object]) -> bytes:
-    """Hash a deterministic operation and validated semantic payload."""
-    body = json.dumps(
-        {"operation": operation, "payload": payload},
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(body).digest()
+def digest(
+    operation: str,
+    target: UUID,
+    version: int | None,
+    body: dict[str, object],
+) -> bytes:
+    """Build the shared M1 digest from the normalized command components."""
+    return shared_digest(operation, target, version, body)

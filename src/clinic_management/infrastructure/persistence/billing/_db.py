@@ -9,6 +9,7 @@ from clinic_management.domain.shared.errors import (
     ConflictError,
     PersistenceError,
 )
+from clinic_management.infrastructure.persistence.postgres import Session
 
 
 class DbCursor(Protocol):
@@ -44,11 +45,17 @@ class DbConnection(Protocol):
         ...
 
 
+DbConnectionLike = Session | DbConnection
 Row = Mapping[str, object] | Sequence[object]
 
 
+def _cursor(connection: DbConnectionLike) -> DbCursor:
+    """Return a cursor for either the M1 session or a focused test double."""
+    return connection.cursor()
+
+
 def fetch_one(
-    connection: DbConnection,
+    connection: DbConnectionLike,
     statement: str,
     parameters: tuple[object, ...] = (),
 ) -> object | None:
@@ -65,7 +72,7 @@ def fetch_one(
     Raises:
         ClinicError: A safe persistence or uniqueness error if the driver fails.
     """
-    cursor = connection.cursor()
+    cursor = _cursor(connection)
     try:
         _execute(cursor, statement, parameters)
         return cursor.fetchone()
@@ -74,7 +81,7 @@ def fetch_one(
 
 
 def fetch_all(
-    connection: DbConnection,
+    connection: DbConnectionLike,
     statement: str,
     parameters: tuple[object, ...] = (),
 ) -> Sequence[object]:
@@ -91,7 +98,7 @@ def fetch_all(
     Raises:
         ClinicError: A safe persistence or uniqueness error if the driver fails.
     """
-    cursor = connection.cursor()
+    cursor = _cursor(connection)
     try:
         _execute(cursor, statement, parameters)
         return cursor.fetchall()
@@ -100,7 +107,7 @@ def fetch_all(
 
 
 def execute(
-    connection: DbConnection,
+    connection: DbConnectionLike,
     statement: str,
     parameters: tuple[object, ...] = (),
 ) -> int:
@@ -117,7 +124,7 @@ def execute(
     Raises:
         ClinicError: A safe persistence or uniqueness error if the driver fails.
     """
-    cursor = connection.cursor()
+    cursor = _cursor(connection)
     try:
         _execute(cursor, statement, parameters)
         return cursor.rowcount
@@ -126,7 +133,7 @@ def execute(
 
 
 def execute_returning(
-    connection: DbConnection,
+    connection: DbConnectionLike,
     statement: str,
     parameters: tuple[object, ...] = (),
 ) -> object | None:
@@ -143,7 +150,7 @@ def execute_returning(
     Raises:
         ClinicError: A safe persistence or uniqueness error if the driver fails.
     """
-    cursor = connection.cursor()
+    cursor = _cursor(connection)
     try:
         _execute(cursor, statement, parameters)
         return cursor.fetchone()

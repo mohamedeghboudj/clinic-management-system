@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -10,6 +10,9 @@ from typing import Protocol
 from urllib.parse import urlsplit
 from uuid import UUID
 
+from aiohttp import web
+
+from clinic_management.api.platform import CORRELATION, PRINCIPAL
 from clinic_management.application.contracts.billing import InvoiceSummary
 from clinic_management.application.contracts.visit import CommandContext, CommandReceipt
 from clinic_management.application.ports.visit import BillingWorkflow
@@ -70,7 +73,7 @@ class BillingApi:
     def __init__(
         self,
         workflow: BillingWorkflow,
-        command_status: CommandStatusReader,
+        command_status: CommandStatusReader | None,
         identifiers: IdentifierGenerator,
     ) -> None:
         """Bind the adapter to workflow, command-status and UUID ports.
@@ -92,6 +95,7 @@ class BillingApi:
         principal: Principal | None,
         headers: Mapping[str, str],
         body: object | None = None,
+        correlation_id: UUID | None = None,
     ) -> ApiResponse:
         """Handle one billing route without trusting client identity fields.
 
@@ -101,18 +105,19 @@ class BillingApi:
             principal: Identity-provider result, or None when authentication failed.
             headers: Transport headers supplied by the server adapter.
             body: Decoded JSON object for mutation routes.
+            correlation_id: Correlation UUID created by the shared platform boundary,
+                or None for framework-neutral callers.
 
         Returns:
             A response with a stable status, safe JSON body and correlation header.
         """
-        correlation_id = self._identifiers.new_id()
+        correlation_id = correlation_id or self._identifiers.new_id()
         try:
             principal, key = self._authorize_request(
                 principal,
                 headers,
                 mutation=method.upper() == "POST",
-                versioned=method.upper() == "POST"
-                and self._is_versioned_route(path),
+                versioned=method.upper() == "POST" and self._is_versioned_route(path),
             )
             return self._dispatch(
                 method.upper(),
@@ -134,7 +139,52 @@ class BillingApi:
                 correlation_id,
             )
 
-    def _dispatch(
+    def command_response(self, response: ApiResponse) -> web.Response:
+        """Encode a neutral response for an aiohttp route adapter."""
+        return web.json_response(response.body, status=response.status, headers=response.headers)
+
+    def command_route(self) -> Callable[[web.Request], Awaitable[web.Response]]:
+        """Create an M1 route handler for a billing command path."""
+
+        async def handler(request: web.Request) -> web.Response:
+            """Decode and dispatch one authenticated command request."""
+            try:
+                payload = await request.json()
+            except ValueError, UnicodeDecodeError:
+                response = self._error(
+                    ValidationError(code="INVALID_VALUE", message_key="api.body.invalid"),
+                    request[CORRELATION],
+                )
+            else:
+                response = self.handle(
+                    request.method,
+                    request.path,
+                    principal=request[PRINCIPAL],
+                    headers=request.headers,
+                    body=payload,
+                    correlation_id=request[CORRELATION],
+                )
+            return self.command_response(response)
+
+        return handler
+
+    def query_route(self) -> Callable[[web.Request], Awaitable[web.Response]]:
+        """Create an M1 route handler for an authenticated billing read."""
+
+        async def handler(request: web.Request) -> web.Response:
+            """Dispatch one authenticated billing read request."""
+            response = self.handle(
+                request.method,
+                request.path,
+                principal=request[PRINCIPAL],
+                headers=request.headers,
+                correlation_id=request[CORRELATION],
+            )
+            return self.command_response(response)
+
+        return handler
+
+    def _dispatch(  # noqa: C901
         self,
         method: str,
         path: str,
@@ -210,6 +260,10 @@ class BillingApi:
             balance = self._workflow.balance(principal, invoice_id=invoice_id)
             return self._ok(_encode_balance(balance), correlation_id)
         if method == "GET" and len(route) == 2 and route[0] == "commands":
+            if self._command_status is None:
+                raise DependencyUnavailableError(
+                    code="DEPENDENCY_UNAVAILABLE", message_key="command.status.unavailable"
+                )
             command = self._command_status.command_status(
                 principal,
                 _uuid(route[1], "command.key.invalid"),
@@ -237,9 +291,7 @@ class BillingApi:
         if clinic_id != principal.clinic_id:
             raise PermissionDeniedError(code="ACCESS_DENIED", message_key="access.clinic_denied")
         key = (
-            _uuid(_header(headers, "idempotency-key"), "command.key.invalid")
-            if mutation
-            else None
+            _uuid(_header(headers, "idempotency-key"), "command.key.invalid") if mutation else None
         )
         if versioned:
             _if_match(headers)

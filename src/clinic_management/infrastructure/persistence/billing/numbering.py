@@ -7,13 +7,17 @@ from uuid import UUID
 
 from clinic_management.application.ports.billing import InvoiceNumberGenerator
 from clinic_management.domain.shared.errors import ValidationError
-from clinic_management.infrastructure.persistence.billing._db import DbConnection, fetch_one
+from clinic_management.infrastructure.persistence.billing._db import (
+    DbConnectionLike,
+    fetch_one,
+    row_value,
+)
 
 
 class PostgresInvoiceNumberGenerator(InvoiceNumberGenerator):
     """Allocate sequential invoice numbers on the caller's active transaction."""
 
-    def __init__(self, connection: DbConnection) -> None:
+    def __init__(self, connection: DbConnectionLike) -> None:
         """Bind number allocation to a caller-owned database connection.
 
         Args:
@@ -49,9 +53,15 @@ class PostgresInvoiceNumberGenerator(InvoiceNumberGenerator):
             """,
             (clinic_id, year),
         )
-        if not isinstance(row, tuple) or len(row) != 1 or type(row[0]) is not int:
+        try:
+            sequence_value = row_value(row, key="last_value", index=0)
+        except Exception as exc:
+            raise ValidationError(
+                code="INVALID_VALUE", message_key="invoice.counter.invalid"
+            ) from exc
+        if type(sequence_value) is not int:
             raise ValidationError(code="INVALID_VALUE", message_key="invoice.counter.invalid")
-        sequence = row[0]
+        sequence = sequence_value
         if not 1 <= sequence <= 9_999_999:
             raise ValidationError(code="INVALID_VALUE", message_key="invoice.counter.exhausted")
         return f"INV-{year:04d}-{sequence:07d}"
