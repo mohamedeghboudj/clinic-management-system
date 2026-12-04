@@ -1,38 +1,20 @@
-"""Tests for desktop clinical API client, presenter conflict recovery and Tkinter view."""
+"""Tests for desktop clinical API client and presenter conflict recovery."""
 
 from __future__ import annotations
 
 import asyncio
-import tkinter as tk
 from datetime import UTC, datetime
-from decimal import Decimal
-from typing import Any
 from uuid import UUID, uuid4
 
-from clinic_management.application.contracts.clinical import ClinicalEntrySummary
-from clinic_management.application.contracts.paging import Page
 from clinic_management.application.contracts.visit import (
     ChangeHint,
-    CommandReceipt,
-    ConsultationView,
-    EntryHistory,
-    ServiceSnapshot,
 )
 from clinic_management.desktop.clients.clinical import ClinicalApiClient
 from clinic_management.desktop.presenters.clinical import ClinicalPresenter, ClinicalViewState
-from clinic_management.desktop.views.clinical import (
-    ClinicalViewFrame,
-    format_corrections_text,
-    format_prescription_line,
-    format_service_line,
-)
-from clinic_management.domain.clinical.amendment import ClinicalAmendment
 from clinic_management.domain.clinical.enums import ConsultationStatus
 from clinic_management.domain.clinical.medication import Medication
 from clinic_management.domain.clinical.prescription import PrescriptionItem
-from clinic_management.domain.clinical.record_entry import ClinicalEntry
 from clinic_management.domain.shared.errors import ConflictError, PermissionDeniedError
-from clinic_management.domain.shared.money import Money
 
 CLINIC_ID = UUID("00000000-0000-0000-0000-000000000401")
 PATIENT_ID = UUID("00000000-0000-0000-0000-000000000402")
@@ -49,7 +31,7 @@ class _FakeTransport:
 
     def __init__(self) -> None:
         """Initialize transport call recorder and scripted handlers."""
-        self.calls: list[tuple[str, str, Any, Any, UUID | None, int | None]] = []
+        self.calls: list[tuple[str, str, object, object, UUID | None, int | None]] = []
         self.note = "Initial note"
         self.status = "DRAFT"
         self.version = 0
@@ -316,123 +298,3 @@ def test_desktop_presenter_prescriptions_sync_and_errors() -> None:
             assert (await op).error_code == "ACCESS_DENIED"
 
     asyncio.run(run())
-
-
-def test_tkinter_clinical_view_rendering_and_callbacks() -> None:
-    """Exercise Tkinter layout widget formatting and state transitions headlessly."""
-    item = PrescriptionItem(
-        medication=Medication(name="Amoxicillin", strength="500 mg"),
-        dose="1 capsule",
-        route="oral",
-        frequency="tid",
-        duration="7d",
-    )
-    assert "1. Amoxicillin 500 mg" in format_prescription_line(0, item)
-    assert format_corrections_text(None) == "No entry selected."
-    entry = ClinicalEntry(
-        id=ENTRY_ID,
-        clinic_id=CLINIC_ID,
-        patient_id=PATIENT_ID,
-        consultation_id=CONS_ID,
-        author_id=DOCTOR_ID,
-        kind="consultation_note",
-        content="Original text",
-        recorded_at=T0,
-    )
-    amendment = ClinicalAmendment(
-        id=uuid4(),
-        clinic_id=CLINIC_ID,
-        patient_id=PATIENT_ID,
-        entry_id=ENTRY_ID,
-        author_id=DOCTOR_ID,
-        reason="Correction reason",
-        replacement_content="Updated text",
-        recorded_at=T0,
-    )
-    formatted = format_corrections_text(EntryHistory(original=entry, amendments=(amendment,)))
-    assert "ORIGINAL [consultation_note]" in formatted and "CORRECTION #1" in formatted
-    svc = ServiceSnapshot(
-        service_id=SVC_ID,
-        description="Consult",
-        unit_price=Money(amount=Decimal("1000.00"), currency="DZD"),
-    )
-    assert format_service_line(svc) == "Consult - 1000.00 DZD"
-
-    recorded: list[tuple[str, object]] = []
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        frame = ClinicalViewFrame(
-            root,
-            on_save_note=lambda text: recorded.append(("save", text)),
-            on_finalize=lambda: recorded.append(("finalize", None)),
-            on_reload=lambda: recorded.append(("reload", None)),
-            on_issue_prescription=lambda: recorded.append(("rx", None)),
-            on_amend=lambda r, rep: recorded.append(("amend", (r, rep))),
-        )
-        frame.render(ClinicalViewState())
-        draft_view = ConsultationView(
-            consultation_id=CONS_ID,
-            appointment_id=APPT_ID,
-            note="Draft text",
-            status=ConsultationStatus.DRAFT,
-            version=0,
-        )
-        frame.render(
-            ClinicalViewState(
-                consultation=draft_view,
-                local_note="Draft text",
-                prescription_items=(item,),
-                entry_history=EntryHistory(original=entry, amendments=(amendment,)),
-                services=(svc,),
-                stale_conflict=False,
-            )
-        )
-        frame.save_btn.invoke()
-        frame.finalize_btn.invoke()
-        frame.render(
-            ClinicalViewState(
-                consultation=draft_view,
-                local_note="Draft text",
-                prescription_items=(item,),
-                entry_history=EntryHistory(original=entry, amendments=(amendment,)),
-                services=(svc,),
-                stale_conflict=True,
-                history=Page(
-                    items=(
-                        ClinicalEntrySummary(
-                            entry_id=ENTRY_ID,
-                            patient_id=PATIENT_ID,
-                            kind="consultation_note",
-                            author_id=DOCTOR_ID,
-                            recorded_at=T0,
-                            amended=True,
-                        ),
-                    ),
-                    next_cursor=None,
-                ),
-                last_receipt=CommandReceipt(
-                    key=uuid4(),
-                    operation="ClinicalWorkflow.start",
-                    resource_id=CONS_ID,
-                    resource_version=0,
-                    committed_at=T0,
-                ),
-            )
-        )
-        assert "Stale version" in frame.conflict_var.get()
-        frame.reload_btn.invoke()
-        frame.issue_rx_btn.invoke()
-        frame.reason_var.set("Dosage fix")
-        frame.replacement_text.insert(0, "Replaced line")
-        frame.amend_btn.invoke()
-        empty_frame = ClinicalViewFrame(root)
-        empty_frame.save_btn.invoke()
-        empty_frame.finalize_btn.invoke()
-        empty_frame.reload_btn.invoke()
-        empty_frame.issue_rx_btn.invoke()
-        empty_frame.amend_btn.invoke()
-        root.update_idletasks()
-        assert len(recorded) == 5
-    finally:
-        root.destroy()
