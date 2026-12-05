@@ -35,7 +35,7 @@ Before combining figures in clinic reports, the domain enforces four strict dist
        - Commit transaction atomically.
      - **Loser / Replay Path (Insert conflicted - 0 rows affected):**
        - Read the existing ledger row for `(clinic_id, actor_id, 'PAYMENT_RECORD', idempotency_key)` in a subsequent statement under the invoice/ledger lock; verify the stored actor/clinic match the trusted namespace.
-       - Verify `existing.payload_hash == payload_hash`. If the hash differs, raise `ConflictError(code="IDEMPOTENCY_KEY_REUSED", message_key="payment.idempotency.conflict")` and roll back without mutating state.
+       - Verify `existing.payload_hash == payload_hash`. If the hash differs, raise `COMMAND_CONFLICT` and roll back without mutating state. The current M1/M5 implementation emits `COMMAND_CONFLICT`; M4's original contract evidence uses `IDEMPOTENCY_KEY_REUSED`, which the M5 boundary normalizes to the M1 code.
        - If the payload matches, return the original committed `PaymentReceipt` snapshot with zero duplicate payment insertions and zero duplicate audit/outbox side effects.
 - **Concurrent 2-Request Timeline (1000 DZD Invoice, Two Concurrent 400 DZD Requests A & B with Key `K1`):**
   | Step | Request A | Request B: same key and same 400 DZD command |
@@ -257,7 +257,7 @@ The replay read intentionally uses a new READ COMMITTED statement snapshot. A fu
 
 To be executed against a real remote PostgreSQL database instance during Sprint 2 integration testing:
 1. **Concurrent Same-Key Same-Payload Test:** Spawn two concurrent asynchronous workers delivering identical `RecordPaymentCommand` with key `K1` and amount `400 DZD` for a `1000 DZD` invoice. Assert exactly 1 payment record is created, exactly 1 audit/outbox entry is appended, and both workers receive identical `PaymentReceipt` snapshots.
-2. **Concurrent Same-Key Mutated-Payload Test:** Spawn two concurrent workers with key `K1`, where Worker A sends `400 DZD` and Worker B sends `500 DZD`. Assert the winner commits successfully and the loser raises `ConflictError(code="IDEMPOTENCY_KEY_REUSED")` without mutating invoice balances.
+2. **Concurrent Same-Key Mutated-Payload Test:** Spawn two concurrent workers with key `K1`, where Worker A sends `400 DZD` and Worker B sends `500 DZD`. Assert the winner commits successfully and the loser raises `COMMAND_CONFLICT` without mutating invoice balances. The current M1/M5 code is `COMMAND_CONFLICT`; M4's original evidence is `IDEMPOTENCY_KEY_REUSED`.
 3. **Concurrent Distinct-Key Overpayment Test:** Spawn two workers with distinct keys `K1` and `K2`, sending `700 DZD` each concurrently against a `1000 DZD` invoice under `FOR UPDATE` serialization. Assert the winner commits `700 DZD` and the loser's validation correctly observes `300 DZD` remaining balance and raises `ValidationError(code="PAYMENT_EXCEEDS_BALANCE")`.
 4. **Unknown Outcome Retry Test:** Simulate a network partition immediately after a successful commit. Assert a retry with the same idempotency key and payload returns the original committed receipt without re-executing payment side effects.
 
