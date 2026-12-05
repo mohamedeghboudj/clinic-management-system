@@ -1,6 +1,6 @@
 # Clinic database design
 
-The connected visit requires 31 application tables. The [PostgreSQL reference definition](clinic-schema.sql) specifies every column, nullability, key, check and index. It is a design artifact for review. Sprint 2 migrations must be rehearsed on an isolated remote test target before deployment. Supabase owns `auth.users` and its credential and session tables. The shared Python service owns the private `clinic_app` schema.
+The connected visit requires 31 application tables. The [PostgreSQL reference definition](clinic-schema.sql) specifies every column, nullability, key, check and index. The [versioned migrations](../../supabase/migrations/) are the deployment source and add runtime grants, tenant policies and outbox publication. The [platform runbook](../runbooks/connected-platform.md) explains deployment and verification. Supabase owns `auth.users` and its credential and session tables. The shared Python service owns the private `clinic_app` schema.
 
 ## Read the visit from left to right
 
