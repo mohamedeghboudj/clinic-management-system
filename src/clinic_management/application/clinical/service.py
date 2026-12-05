@@ -25,7 +25,7 @@ from clinic_management.application.clinical.codec import (
     validate_nonnegative_int,
     validate_uuid_value,
 )
-from clinic_management.application.clinical.queries import ClinicalQueries, default_assigned_staff
+from clinic_management.application.clinical.queries import ClinicalQueries
 from clinic_management.application.contracts.clinical import ClinicalEntrySummary
 from clinic_management.application.contracts.paging import Page, PageRequest
 from clinic_management.application.contracts.visit import (
@@ -83,17 +83,17 @@ class ClinicalService(ClinicalWorkflow):
         *,
         clock: Clock,
         ids: IdGenerator,
+        assigned_staff: AssignedStaffLookup,
         policy: PolicyProvider | None = None,
-        assigned_staff: AssignedStaffLookup | None = None,
     ) -> None:
-        """Inject platform transaction factory, clock, ID source and authorization policy.
+        """Inject platform transaction factory, clock, ID source, lookup and policy.
 
         Args:
             transactions: Factory creating a fresh clinic-scoped ``VisitTransaction``.
             clock: Authoritative server UTC clock.
             ids: Identifier generator for newly created entities and audit/outbox rows.
+            assigned_staff: Explicit server lookup returning staff IDs assigned to a patient.
             policy: Static ``AccessPolicy`` or per-transaction policy resolver.
-            assigned_staff: Server lookup returning staff IDs assigned to a patient.
         """
         self._transactions = transactions
         self._clock = clock
@@ -101,9 +101,7 @@ class ClinicalService(ClinicalWorkflow):
         self._policy: PolicyProvider = (
             policy if policy is not None else AccessPolicy(grants=clinical_default_grants())
         )
-        self._assigned_staff: AssignedStaffLookup = (
-            assigned_staff if assigned_staff is not None else default_assigned_staff
-        )
+        self._assigned_staff = assigned_staff
         self._queries = ClinicalQueries(
             transactions,
             policy=self._policy,

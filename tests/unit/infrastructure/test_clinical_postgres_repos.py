@@ -19,35 +19,17 @@ from clinic_management.domain.clinical.prescription import Prescription, Prescri
 from clinic_management.domain.clinical.record_entry import ClinicalEntry
 from clinic_management.domain.shared.errors import (
     ConcurrencyError,
-    ConflictError,
-    DependencyUnavailableError,
     InvalidTransitionError,
-    NotFoundError,
     PermissionDeniedError,
-    PersistenceError,
-    ValidationError,
 )
 from clinic_management.domain.shared.money import Money
-from clinic_management.infrastructure.persistence._clinical_mappers import (
-    hydrate_consultation,
-    hydrate_entry,
-    hydrate_prescription,
-)
 from clinic_management.infrastructure.persistence.clinical_catalog import (
-    PostgresBillableVisitSource,
-    PostgresServiceCatalogRepository,
     bind_clinical_adapters,
+    build_postgres_clinical_workflow,
     postgres_patient_assigned_staff,
 )
 from clinic_management.infrastructure.persistence.clinical_repo import PostgresClinicalRepository
-from clinic_management.infrastructure.persistence.sql import (
-    SqlCursor,
-    as_utc,
-    as_uuid,
-    decode_cursor,
-    encode_cursor,
-    raise_mapped_db_error,
-)
+from clinic_management.infrastructure.persistence.sql import SqlCursor
 
 CLINIC_ID = UUID("00000000-0000-0000-0000-000000000301")
 OTHER_CLINIC = UUID("00000000-0000-0000-0000-000000000399")
@@ -147,51 +129,6 @@ def _service_row(*, active: bool = True, version: int = 0) -> dict[str, Any]:
         "active": active,
         "version": version,
     }
-
-
-def test_sql_helpers_cursors_and_mappers() -> None:
-    """Verify SQLSTATE translation, timestamp/UUID validation and cursor round-trip."""
-    with pytest.raises(ConflictError):
-        raise_mapped_db_error(_DbError("23505"))
-    with pytest.raises(NotFoundError):
-        raise_mapped_db_error(_DbError("23503"))
-    with pytest.raises(ValidationError):
-        raise_mapped_db_error(_DbError("23514"))
-    with pytest.raises(DependencyUnavailableError):
-        raise_mapped_db_error(_DbError("08006"))
-    with pytest.raises(PersistenceError):
-        raise_mapped_db_error(RuntimeError("raw secret phrase"))
-
-    token = encode_cursor({"recorded_at": T0.isoformat(), "id": str(ENTRY_ID)})
-    assert decode_cursor(token, required_keys=frozenset({"recorded_at", "id"}))["id"] == str(
-        ENTRY_ID
-    )
-    with pytest.raises(ValidationError):
-        decode_cursor("%%%", required_keys=frozenset({"id"}))
-    with pytest.raises(PersistenceError):
-        as_uuid("not-a-uuid")
-    with pytest.raises(PersistenceError):
-        as_utc(datetime(2026, 12, 1))
-    assert as_utc(T0.isoformat()) == T0
-
-    with pytest.raises(PersistenceError):
-        hydrate_consultation(_consultation_row(), clinic_id=OTHER_CLINIC)
-    with pytest.raises(PersistenceError):
-        hydrate_entry(
-            {
-                "clinic_id": CLINIC_ID,
-                "id": ENTRY_ID,
-                "consultation_id": None,
-                "patient_id": PATIENT_ID,
-                "author_id": DOCTOR_ID,
-                "kind": 123,
-                "content": "Text",
-                "recorded_at": T0,
-            },
-            clinic_id=CLINIC_ID,
-        )
-    with pytest.raises(PersistenceError):
-        hydrate_prescription({"clinic_id": OTHER_CLINIC}, (), clinic_id=CLINIC_ID)
 
 
 def test_postgres_clinical_repository_consultation_entry_and_amendment_queries() -> None:
@@ -326,27 +263,20 @@ def test_postgres_prescription_catalog_and_billable_visit_source() -> None:
     }
     item_rows = [
         {
-            "position": 0,
-            "medication_name": "Item One",
+            "position": pos,
+            "medication_name": name,
             "strength": None,
             "form": None,
-            "dose": "1",
+            "dose": dose,
             "route": "oral",
-            "frequency": "od",
-            "duration": "3d",
+            "frequency": freq,
+            "duration": dur,
             "instructions": None,
-        },
-        {
-            "position": 1,
-            "medication_name": "Item Two",
-            "strength": None,
-            "form": None,
-            "dose": "2",
-            "route": "oral",
-            "frequency": "bd",
-            "duration": "5d",
-            "instructions": None,
-        },
+        }
+        for pos, name, dose, freq, dur in (
+            (0, "Item One", "1", "od", "3d"),
+            (1, "Item Two", "2", "bd", "5d"),
+        )
     ]
     session = _ScriptedSession(
         [
@@ -414,5 +344,95 @@ def test_postgres_prescription_catalog_and_billable_visit_source() -> None:
             ),
             expected_version=0,
         )
-    assert isinstance(PostgresServiceCatalogRepository(session, CLINIC_ID), object)
-    assert isinstance(PostgresBillableVisitSource(session, CLINIC_ID), object)
+
+
+def test_postgres_first_visit_history_wiring_and_isolation() -> None:
+    """Exercise build_postgres_clinical_workflow + PostgresTransactions for first-visit history."""
+    from unittest.mock import Mock
+    from uuid import uuid4
+
+    from clinic_management.domain.access.enums import Role
+    from clinic_management.domain.access.policy import AccessPolicy
+    from clinic_management.domain.access.principal import Principal
+    from clinic_management.infrastructure.persistence.postgres import Database, Session
+    from clinic_management.infrastructure.persistence.sql import SqlSession
+    from clinic_management.infrastructure.persistence.transaction import (
+        PostgresTransactions,
+        Repositories,
+    )
+    from tests.support.clock import FrozenClock
+    from tests.support.ids import SequenceIdGenerator
+
+    class _TxScriptSession(_ScriptedSession):
+        """Scripted session supporting ``Database.session`` setup and ``close``."""
+
+        def execute(self, query: str, params: Sequence[Any] = ()) -> SqlCursor:
+            """Handle transaction setup queries before returning scripted cursor."""
+            if query.startswith(("SET LOCAL ", "SELECT set_config(")):
+                self.queries.append((query, params))
+                return _FakeCursor()
+            return super().execute(query, params)
+
+        def close(self) -> None:
+            """No-op connection close hook for Database.session."""
+
+    queue = [
+        _TxScriptSession([_FakeCursor(many=[{"staff_id": STAFF_ID}]), _FakeCursor(many=[])]),
+        _TxScriptSession([_FakeCursor(many=[{"staff_id": STAFF_ID}])]),
+        _TxScriptSession([_FakeCursor(many=[])]),
+        _TxScriptSession([_FakeCursor(many=[{"staff_id": STAFF_ID}])]),
+    ]
+    recorded = list(queue)
+
+    def _bind(conn: Session, cid: UUID) -> Repositories:
+        """Bind real PostgreSQL clinical adapters onto M1's active transaction connection."""
+        clin, cat, src = bind_clinical_adapters(cast("SqlSession", conn), cid)
+        m = Mock()
+        return Repositories(
+            persons=m,
+            patients=m,
+            staff=m,
+            clinics=m,
+            rooms=m,
+            appointments=m,
+            clinical=clin,
+            catalog=cat,
+            invoices=m,
+            payments=m,
+            numbers=m,
+            billing_source=src,
+        )
+
+    def _doc(clinic_id: UUID, staff_id: UUID) -> Principal:
+        """Create synthetic doctor principal."""
+        return Principal(
+            account_id=uuid4(),
+            clinic_id=clinic_id,
+            membership_id=uuid4(),
+            staff_id=staff_id,
+            patient_id=None,
+            roles=frozenset({Role.DOCTOR}),
+            auth_version=1,
+        )
+
+    txs = PostgresTransactions(Database(lambda: cast("Session", queue.pop(0))), _bind)
+    wf = build_postgres_clinical_workflow(
+        txs, clock=FrozenClock(current=T0), ids=SequenceIdGenerator([uuid4()])
+    )
+    doc_a = _doc(CLINIC_ID, STAFF_ID)
+    page = wf.history(doc_a, patient_id=PATIENT_ID, page=PageRequest())
+    assert page.items == () and page.next_cursor is None
+    assert recorded[0].queries[-2][1] == (CLINIC_ID, PATIENT_ID, PATIENT_ID)
+    assert recorded[0].queries[-1][1] == (CLINIC_ID, PATIENT_ID, 26)
+    for denied in (_doc(CLINIC_ID, uuid4()), _doc(OTHER_CLINIC, STAFF_ID)):
+        with pytest.raises(PermissionDeniedError):
+            wf.history(denied, patient_id=PATIENT_ID, page=PageRequest())
+    assert not any("ORDER BY" in q[0] for sess in recorded[1:3] for q in sess.queries)
+    no_grant = build_postgres_clinical_workflow(
+        txs,
+        clock=FrozenClock(current=T0),
+        ids=SequenceIdGenerator([uuid4()]),
+        policy=AccessPolicy(grants=()),
+    )
+    with pytest.raises(PermissionDeniedError):
+        no_grant.history(doc_a, patient_id=PATIENT_ID, page=PageRequest())

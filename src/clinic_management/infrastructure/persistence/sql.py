@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-import base64
-import json
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, NoReturn, Protocol
 from uuid import UUID
 
+from clinic_management.application.clinical.codec import (
+    decode_scoped_cursor,
+    encode_scoped_cursor,
+)
 from clinic_management.domain.shared.errors import (
     ConflictError,
     DependencyUnavailableError,
@@ -162,25 +164,30 @@ def as_utc(value: object) -> datetime:
     )
 
 
-def encode_cursor(payload: dict[str, str]) -> str:
+def encode_cursor(payload: Mapping[str, str]) -> str:
     """Encode stable sort-key cursor data as ASCII URL-safe base64 without padding.
 
     Args:
-        payload: Canonical cursor dictionary bound to sort fields and ID tie-breaker.
+        payload: Canonical cursor dictionary bound to query scope and sort fields.
 
     Returns:
         Opaque ASCII cursor string within paging limits.
     """
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    return encode_scoped_cursor(payload)
 
 
-def decode_cursor(cursor: str, *, required_keys: frozenset[str]) -> dict[str, str]:
+def decode_cursor(
+    cursor: str,
+    *,
+    required_keys: frozenset[str],
+    expected_scope: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     """Decode and validate a previously issued keyset pagination cursor.
 
     Args:
         cursor: Client-supplied ASCII cursor token.
         required_keys: Exact cursor keys expected by the target query.
+        expected_scope: Optional expected query, clinic and filter bindings.
 
     Returns:
         Validated string cursor fields.
@@ -188,15 +195,4 @@ def decode_cursor(cursor: str, *, required_keys: frozenset[str]) -> dict[str, st
     Raises:
         ValidationError: If the token is malformed, corrupted or mismatched.
     """
-    try:
-        padded = cursor + "=" * (-len(cursor) % 4)
-        decoded = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
-    except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValidationError(code="INVALID_VALUE", message_key="paging.cursor.invalid") from exc
-    if (
-        not isinstance(decoded, dict)
-        or set(decoded.keys()) != required_keys
-        or any(not isinstance(v, str) or not v for v in decoded.values())
-    ):
-        raise ValidationError(code="INVALID_VALUE", message_key="paging.cursor.invalid")
-    return dict(decoded)
+    return decode_scoped_cursor(cursor, required_keys=required_keys, expected_scope=expected_scope)

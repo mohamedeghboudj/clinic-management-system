@@ -5,11 +5,20 @@ from __future__ import annotations
 from decimal import Decimal
 from uuid import UUID
 
+from clinic_management.application.clinical.auth import PolicyProvider
+from clinic_management.application.clinical.codec import (
+    decode_services_cursor,
+    encode_services_cursor,
+)
+from clinic_management.application.clinical.service import ClinicalService
 from clinic_management.application.contracts.paging import Page, PageRequest
 from clinic_management.application.contracts.visit import ServiceSnapshot
 from clinic_management.application.ports.clinical import ServiceCatalogRepository
+from clinic_management.application.ports.clock import Clock
+from clinic_management.application.ports.identity import IdGenerator
 from clinic_management.application.ports.visit_transaction import (
     BillableVisitSource,
+    TransactionFactory,
     VisitTransaction,
 )
 from clinic_management.domain.clinical.enums import ConsultationStatus
@@ -26,8 +35,6 @@ from clinic_management.infrastructure.persistence.clinical_repo import PostgresC
 from clinic_management.infrastructure.persistence.sql import (
     SqlSession,
     as_uuid,
-    decode_cursor,
-    encode_cursor,
     raise_mapped_db_error,
 )
 
@@ -128,16 +135,19 @@ class PostgresServiceCatalogRepository(ServiceCatalogRepository):
 
     def list_active(self, clinic_id: UUID, page: PageRequest) -> Page[ServiceCatalogItem]:
         """List active services ordered deterministically by ``(code ASC, id ASC)``."""
+        cursor_bounds: tuple[str, UUID] | None = None
+        if page.cursor is not None:
+            cursor_bounds = decode_services_cursor(page.cursor, clinic_id=clinic_id)
         if clinic_id != self.clinic_id:
             return Page(items=(), next_cursor=None)
-        if page.cursor is None:
+        if cursor_bounds is None:
             rows = list(self.conn.execute(_LIST_ACTIVE_SQL, (clinic_id, page.limit + 1)).fetchall())
         else:
-            decoded = decode_cursor(page.cursor, required_keys=frozenset({"code", "id"}))
+            cursor_code, cursor_id = cursor_bounds
             rows = list(
                 self.conn.execute(
                     _LIST_ACTIVE_CURSOR_SQL,
-                    (clinic_id, decoded["code"], as_uuid(decoded["id"]), page.limit + 1),
+                    (clinic_id, cursor_code, cursor_id, page.limit + 1),
                 ).fetchall()
             )
         has_more = len(rows) > page.limit
@@ -146,7 +156,7 @@ class PostgresServiceCatalogRepository(ServiceCatalogRepository):
         next_cursor = None
         if has_more and items:
             last = items[-1]
-            next_cursor = encode_cursor({"code": last.code, "id": str(last.id)})
+            next_cursor = encode_services_cursor(clinic_id, code=last.code, service_id=last.id)
         return Page(items=items, next_cursor=next_cursor)
 
 
@@ -247,4 +257,21 @@ def bind_clinical_adapters(
         PostgresClinicalRepository(conn, clinic_id),
         PostgresServiceCatalogRepository(conn, clinic_id),
         PostgresBillableVisitSource(conn, clinic_id),
+    )
+
+
+def build_postgres_clinical_workflow(
+    transactions: TransactionFactory,
+    *,
+    clock: Clock,
+    ids: IdGenerator,
+    policy: PolicyProvider | None = None,
+) -> ClinicalService:
+    """Compose ``ClinicalService`` with explicit PostgreSQL patient-assignment lookup."""
+    return ClinicalService(
+        transactions,
+        clock=clock,
+        ids=ids,
+        policy=policy,
+        assigned_staff=postgres_patient_assigned_staff,
     )

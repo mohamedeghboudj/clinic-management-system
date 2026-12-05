@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from hashlib import sha256
 from uuid import UUID
 
@@ -20,6 +21,9 @@ ALLOWED_SERVICES_READ_PERMISSIONS = (
     Permission.CLINICAL_READ,
     Permission.CLINICAL_WRITE,
 )
+
+HISTORY_CURSOR_QUERY = "clinical.history.recorded_at_desc_id_desc"
+SERVICES_CURSOR_QUERY = "clinical.services.active.code_asc_id_asc"
 
 _MED_KEYS = frozenset({"name", "strength", "form"})
 _ITEM_KEYS = frozenset({"medication", "dose", "route", "frequency", "duration", "instructions"})
@@ -240,3 +244,168 @@ def validate_uuid_value(value: object, *, message_key: str) -> UUID:
     if not isinstance(value, UUID):
         raise ValidationError(code="INVALID_VALUE", message_key=message_key)
     return value
+
+
+def encode_scoped_cursor(payload: Mapping[str, str]) -> str:
+    """Encode stable query-bound cursor data as ASCII URL-safe base64 without padding.
+
+    Args:
+        payload: Canonical cursor dictionary bound to query scope and keyset values.
+
+    Returns:
+        Opaque ASCII cursor string within paging limits.
+    """
+    raw = json.dumps(dict(payload), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def decode_scoped_cursor(
+    cursor: str,
+    *,
+    required_keys: frozenset[str],
+    expected_scope: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Decode and validate a keyset pagination cursor against its required keys and scope.
+
+    Args:
+        cursor: Client-supplied ASCII cursor token.
+        required_keys: Exact full set of keys expected in the decoded cursor object.
+        expected_scope: Expected fixed query/tenant/filter key-value bindings.
+
+    Returns:
+        Validated string cursor fields.
+
+    Raises:
+        ValidationError: If the token is malformed, corrupted or bound to another query.
+    """
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        decoded = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValidationError(code="INVALID_VALUE", message_key="paging.cursor.invalid") from exc
+    if (
+        not isinstance(decoded, dict)
+        or set(decoded.keys()) != required_keys
+        or any(not isinstance(v, str) or not v for v in decoded.values())
+    ):
+        raise ValidationError(code="INVALID_VALUE", message_key="paging.cursor.invalid")
+    if expected_scope is not None:
+        for key, expected in expected_scope.items():
+            if decoded.get(key) != expected:
+                raise ValidationError(code="INVALID_VALUE", message_key="paging.cursor.invalid")
+    return dict(decoded)
+
+
+def encode_history_cursor(
+    clinic_id: UUID,
+    patient_id: UUID,
+    *,
+    recorded_at: datetime,
+    entry_id: UUID,
+) -> str:
+    """Encode a clinical-history cursor bound to its clinic, patient and ordering.
+
+    Args:
+        clinic_id: Tenant clinic scope for the history listing.
+        patient_id: Target patient scope for the history listing.
+        recorded_at: Timestamp tie value from the last returned history entry.
+        entry_id: UUID tie-breaker from the last returned history entry.
+
+    Returns:
+        Query-bound opaque cursor token.
+    """
+    return encode_scoped_cursor(
+        {
+            "q": HISTORY_CURSOR_QUERY,
+            "clinic_id": str(clinic_id),
+            "patient_id": str(patient_id),
+            "recorded_at": recorded_at.astimezone(UTC).isoformat(),
+            "id": str(entry_id),
+        }
+    )
+
+
+def decode_history_cursor(
+    cursor: str,
+    *,
+    clinic_id: UUID,
+    patient_id: UUID,
+) -> tuple[datetime, UUID]:
+    """Decode and verify a history cursor matches *clinic_id*, *patient_id* and listing.
+
+    Args:
+        cursor: Client-supplied pagination token.
+        clinic_id: Expected clinic scope of the current query.
+        patient_id: Expected patient scope of the current query.
+
+    Returns:
+        Tuple of ``(recorded_at_utc, entry_id)`` keyset bounds.
+
+    Raises:
+        ValidationError: If malformed or issued for another patient, clinic or listing.
+    """
+    scope = {
+        "q": HISTORY_CURSOR_QUERY,
+        "clinic_id": str(clinic_id),
+        "patient_id": str(patient_id),
+    }
+    decoded = decode_scoped_cursor(
+        cursor,
+        required_keys=frozenset({"q", "clinic_id", "patient_id", "recorded_at", "id"}),
+        expected_scope=scope,
+    )
+    try:
+        recorded_at = datetime.fromisoformat(decoded["recorded_at"])
+        entry_id = UUID(decoded["id"])
+    except ValueError as exc:
+        raise ValidationError(code="INVALID_VALUE", message_key="paging.cursor.invalid") from exc
+    if recorded_at.tzinfo is None:
+        raise ValidationError(code="INVALID_VALUE", message_key="paging.cursor.invalid")
+    return recorded_at.astimezone(UTC), entry_id
+
+
+def encode_services_cursor(clinic_id: UUID, *, code: str, service_id: UUID) -> str:
+    """Encode an active-services cursor bound to its clinic and catalog ordering.
+
+    Args:
+        clinic_id: Tenant clinic scope for the service catalog listing.
+        code: Service code from the last returned catalog item.
+        service_id: UUID tie-breaker from the last returned catalog item.
+
+    Returns:
+        Query-bound opaque cursor token.
+    """
+    return encode_scoped_cursor(
+        {
+            "q": SERVICES_CURSOR_QUERY,
+            "clinic_id": str(clinic_id),
+            "code": code,
+            "id": str(service_id),
+        }
+    )
+
+
+def decode_services_cursor(cursor: str, *, clinic_id: UUID) -> tuple[str, UUID]:
+    """Decode and verify an active-services cursor matches *clinic_id* and listing.
+
+    Args:
+        cursor: Client-supplied pagination token.
+        clinic_id: Expected clinic scope of the current catalog query.
+
+    Returns:
+        Tuple of ``(code, service_id)`` keyset bounds.
+
+    Raises:
+        ValidationError: If malformed or issued for another clinic or listing.
+    """
+    scope = {"q": SERVICES_CURSOR_QUERY, "clinic_id": str(clinic_id)}
+    decoded = decode_scoped_cursor(
+        cursor,
+        required_keys=frozenset({"q", "clinic_id", "code", "id"}),
+        expected_scope=scope,
+    )
+    try:
+        service_id = UUID(decoded["id"])
+    except ValueError as exc:
+        raise ValidationError(code="INVALID_VALUE", message_key="paging.cursor.invalid") from exc
+    return decoded["code"], service_id

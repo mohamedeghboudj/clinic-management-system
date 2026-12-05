@@ -15,7 +15,7 @@ from clinic_management.application.clinical.auth import (
 )
 from clinic_management.application.clinical.codec import validate_uuid_value
 from clinic_management.application.contracts.clinical import ClinicalEntrySummary
-from clinic_management.application.contracts.paging import MAX_PAGE_SIZE, Page, PageRequest
+from clinic_management.application.contracts.paging import Page, PageRequest
 from clinic_management.application.contracts.visit import (
     ConsultationView,
     EntryHistory,
@@ -23,26 +23,10 @@ from clinic_management.application.contracts.visit import (
 )
 from clinic_management.application.ports.visit_transaction import (
     TransactionFactory,
-    VisitTransaction,
 )
 from clinic_management.domain.access.principal import Principal
 from clinic_management.domain.clinical.amendment import ClinicalAmendment
 from clinic_management.domain.shared.errors import ClinicError, NotFoundError
-
-
-def default_assigned_staff(
-    tx: VisitTransaction,
-    clinic_id: UUID,
-    patient_id: UUID,
-) -> frozenset[UUID]:
-    """Derive assigned staff IDs from existing patient entries when no index hook is supplied."""
-    history = tx.clinical.list_history(clinic_id, patient_id, PageRequest(limit=MAX_PAGE_SIZE))
-    staff_ids: set[UUID] = set()
-    for summary in history.items:
-        doc = tx.staff.get_doctor(clinic_id, summary.author_id)
-        if doc is not None:
-            staff_ids.add(doc.staff_id)
-    return frozenset(staff_ids)
 
 
 class ClinicalQueries:
