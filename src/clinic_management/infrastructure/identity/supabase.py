@@ -1,0 +1,217 @@
+"""Supabase Auth identity provider and clinic-scoped principal resolver."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Protocol
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+from uuid import UUID
+
+import psycopg
+
+from clinic_management.application.contracts.access import AuthenticatedSession
+from clinic_management.application.ports.identity_provider import IdentityProvider
+from clinic_management.config.server import ServerSettings
+from clinic_management.domain.access.enums import Role
+from clinic_management.domain.access.principal import Principal
+from clinic_management.domain.shared._invariants import require_utc
+from clinic_management.domain.shared.errors import (
+    AuthenticationError,
+    DependencyUnavailableError,
+)
+from clinic_management.infrastructure.identity.jwt import verify_hs256_jwt
+from clinic_management.infrastructure.persistence.postgres import Database
+
+
+@dataclass(frozen=True, kw_only=True)
+class AuthTokenResponse:
+    """Minimal token payload returned by Supabase Auth password grant."""
+
+    access_token: str
+    refresh_token: str
+    expires_at: datetime
+
+
+class SupabaseAuthClientProtocol(Protocol):
+    """Transport boundary for Supabase Auth sign-in requests."""
+
+    def sign_in_with_password(
+        self, email: str, password: str, *, at: datetime
+    ) -> AuthTokenResponse:
+        """Exchange staff credentials for a Supabase Auth session."""
+        ...
+
+
+class UrllibSupabaseAuthClient:
+    """HTTPS client calling Supabase Auth token endpoint with the public publishable key."""
+
+    def __init__(self, *, supabase_url: str, publishable_key: str, timeout: float = 10.0) -> None:
+        """Configure the Supabase Auth project URL and public publishable key."""
+        self.supabase_url = supabase_url.rstrip("/")
+        self.publishable_key = publishable_key
+        self.timeout = timeout
+
+    def sign_in_with_password(
+        self, email: str, password: str, *, at: datetime
+    ) -> AuthTokenResponse:
+        """Authenticate against Supabase Auth without storing or logging passwords."""
+        require_utc(at)
+        body = json.dumps({"email": email, "password": password}).encode("utf-8")
+        req = Request(  # noqa: S310 -- scheme validated at startup (https)
+            f"{self.supabase_url}/auth/v1/token?grant_type=password",
+            data=body,
+            headers={
+                "apikey": self.publishable_key,
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urlopen(req, timeout=self.timeout) as resp:  # noqa: S310 -- https endpoint
+                data = json.loads(resp.read().decode("utf-8"))
+        except HTTPError as exc:
+            if exc.code in {400, 401, 403}:
+                raise AuthenticationError(
+                    code="UNAUTHENTICATED", message_key="auth.credentials.invalid"
+                ) from exc
+            raise DependencyUnavailableError(
+                code="DEPENDENCY_UNAVAILABLE", message_key="auth.provider.unavailable"
+            ) from exc
+        except URLError as exc:
+            raise DependencyUnavailableError(
+                code="DEPENDENCY_UNAVAILABLE", message_key="auth.provider.unavailable"
+            ) from exc
+
+        access_token = data.get("access_token")
+        refresh_token = data.get("refresh_token")
+        expires_in = data.get("expires_in", 3600)
+        if not isinstance(access_token, str) or not isinstance(refresh_token, str):
+            raise AuthenticationError(code="UNAUTHENTICATED", message_key="auth.provider.invalid")
+        expires_at = datetime.fromtimestamp(at.timestamp() + int(expires_in), tz=UTC)
+        return AuthTokenResponse(
+            access_token=access_token,
+            refresh_token=refresh_token,
+            expires_at=expires_at,
+        )
+
+
+class SupabaseIdentityProvider(IdentityProvider):
+    """Verify Supabase JWTs and resolve clinic-scoped Principals from PostgreSQL."""
+
+    def __init__(
+        self,
+        *,
+        db: Database,
+        settings: ServerSettings,
+        default_clinic_id: UUID | None = None,
+        auth_client: SupabaseAuthClientProtocol | None = None,
+    ) -> None:
+        """Initialize the provider with the runtime database and token settings."""
+        self.db = db
+        self.settings = settings
+        self.default_clinic_id = default_clinic_id
+        self.auth_client = auth_client
+        self._revoked_sessions: dict[UUID, datetime] = {}
+
+    def authenticate(
+        self,
+        username: str,
+        password: str,
+        *,
+        at: datetime,
+    ) -> AuthenticatedSession:
+        """Authenticate a staff user via Supabase Auth and resolve their clinic Principal."""
+        require_utc(at)
+        if self.auth_client is None or self.default_clinic_id is None:
+            raise AuthenticationError(
+                code="UNAUTHENTICATED", message_key="auth.client.unconfigured"
+            )
+        tokens = self.auth_client.sign_in_with_password(username, password, at=at)
+        principal = self.resolve_principal(
+            tokens.access_token,
+            clinic_id=self.default_clinic_id,
+            at=at,
+        )
+        return AuthenticatedSession(
+            principal=principal,
+            access_token=tokens.access_token,
+            refresh_token=tokens.refresh_token,
+            expires_at=tokens.expires_at,
+        )
+
+    def resolve_principal(
+        self,
+        access_token: str,
+        *,
+        clinic_id: UUID,
+        at: datetime,
+    ) -> Principal:
+        """Verify the token, account, active clinic membership, and roles."""
+        require_utc(at)
+        claims = verify_hs256_jwt(
+            access_token,
+            signing_key=self.settings.signing_key,
+            issuer=self.settings.token_issuer,
+            audience=self.settings.token_audience,
+            at=at,
+        )
+        if claims.session_id is not None and claims.session_id in self._revoked_sessions:
+            raise AuthenticationError(code="UNAUTHENTICATED", message_key="auth.session.revoked")
+
+        try:
+            with self.db.session(clinic_id) as conn:
+                account = conn.execute(
+                    "SELECT id, enabled, auth_version FROM clinic_app.account WHERE id = %s",
+                    (claims.sub,),
+                ).fetchone()
+                if not account or not account["enabled"]:
+                    raise AuthenticationError(
+                        code="UNAUTHENTICATED", message_key="auth.account.disabled"
+                    )
+                if claims.auth_version is not None and claims.auth_version != int(
+                    account["auth_version"]
+                ):
+                    raise AuthenticationError(
+                        code="UNAUTHENTICATED", message_key="auth.session.invalidated"
+                    )
+
+                membership = conn.execute(
+                    "SELECT id, staff_id, patient_id, active FROM clinic_app.membership "
+                    "WHERE clinic_id = %s AND account_id = %s",
+                    (clinic_id, claims.sub),
+                ).fetchone()
+                if not membership or not membership["active"]:
+                    raise AuthenticationError(
+                        code="UNAUTHENTICATED", message_key="auth.membership.invalid"
+                    )
+
+                role_rows = conn.execute(
+                    "SELECT role FROM clinic_app.membership_role "
+                    "WHERE clinic_id = %s AND membership_id = %s",
+                    (clinic_id, membership["id"]),
+                ).fetchall()
+        except psycopg.OperationalError as exc:
+            raise DependencyUnavailableError(
+                code="DEPENDENCY_UNAVAILABLE", message_key="db.unavailable"
+            ) from exc
+
+        roles = frozenset(Role(str(row["role"])) for row in role_rows)
+        return Principal(
+            account_id=account["id"],
+            clinic_id=clinic_id,
+            membership_id=membership["id"],
+            staff_id=membership["staff_id"],
+            patient_id=membership["patient_id"],
+            roles=roles,
+            auth_version=int(account["auth_version"]),
+        )
+
+    def revoke(self, session_id: UUID, *, at: datetime) -> None:
+        """Revoke a session by ID so subsequent token resolutions are rejected."""
+        require_utc(at)
+        if session_id in self._revoked_sessions:
+            raise AuthenticationError(code="UNAUTHENTICATED", message_key="session.already_revoked")
+        self._revoked_sessions[session_id] = at
