@@ -67,6 +67,9 @@ def test_person_repository_crud_and_clinic_visibility() -> None:
     with pytest.raises(NotFoundError):
         repo.save(person, expected_version=0)
 
+    conn.execute.return_value.rowcount = 1
+    repo.save(person, expected_version=0)
+
 
 def test_patient_repository_search_pagination_and_concurrency() -> None:
     """Paginate clinic-scoped patient search and reject mismatched cursors."""
@@ -113,6 +116,42 @@ def test_patient_repository_search_pagination_and_concurrency() -> None:
     with pytest.raises(NotFoundError):
         repo.save(patient, expected_version=0)
 
+    conn.execute.return_value.rowcount = 1
+    repo.save(patient, expected_version=0)
+    assert repo.get(CLINIC_B_ID, p1_id) is None
+    conn.execute.return_value.fetchone.return_value = {
+        "clinic_id": CLINIC_A_ID,
+        "id": p1_id,
+        "person_id": patient.person_id,
+        "patient_number": "PAT-000001",
+        "emergency_phone": None,
+        "emergency_email": None,
+        "archived_at": None,
+        "version": 0,
+    }
+    loaded_patient = repo.get(CLINIC_A_ID, p1_id)
+    assert loaded_patient is not None
+    assert loaded_patient.patient_number == "PAT-000001"
+
+    conn.execute.return_value.fetchone.return_value = {"total": 4}
+    assert repo.next_patient_number(CLINIC_A_ID) == "PAT-000005"
+
+    page2 = repo.search(CLINIC_A_ID, "Ya", PageRequest(limit=1, cursor=page.next_cursor))
+    assert len(page2.items) == 1
+
+    wrong_clinic_patient = Patient(
+        id=uuid4(),
+        clinic_id=CLINIC_B_ID,
+        person_id=uuid4(),
+        patient_number="PAT-000009",
+    )
+    with pytest.raises(ValueError):
+        repo.add(wrong_clinic_patient)
+    with pytest.raises(ValueError):
+        repo.save(wrong_clinic_patient, expected_version=0)
+    with pytest.raises(ValueError):
+        repo.next_patient_number(CLINIC_B_ID)
+
 
 def test_staff_and_doctor_repository_operations() -> None:
     """Persist and retrieve StaffProfile and DoctorProfile within clinic scope."""
@@ -153,6 +192,32 @@ def test_staff_and_doctor_repository_operations() -> None:
     conn.execute.return_value.rowcount = 0
     conn.execute.return_value.fetchone.return_value = {"1": 1}
     with pytest.raises(ConcurrencyError):
+        repo.save_doctor(doctor, expected_version=0)
+    with pytest.raises(ConcurrencyError):
+        repo.save(staff, expected_version=0)
+
+    conn.execute.return_value.rowcount = 1
+    repo.save(staff, expected_version=0)
+    repo.save_doctor(doctor, expected_version=0)
+
+    conn.execute.return_value.fetchone.return_value = {
+        "clinic_id": CLINIC_A_ID,
+        "id": staff.id,
+        "person_id": staff.person_id,
+        "staff_number": "STF-001",
+        "hired_on": date(2026, 1, 1),
+        "active": True,
+        "version": 0,
+    }
+    loaded_staff = repo.get(CLINIC_A_ID, staff.id)
+    assert loaded_staff is not None
+    assert loaded_staff.staff_number == "STF-001"
+
+    conn.execute.return_value.rowcount = 0
+    conn.execute.return_value.fetchone.return_value = None
+    with pytest.raises(NotFoundError):
+        repo.save(staff, expected_version=0)
+    with pytest.raises(NotFoundError):
         repo.save_doctor(doctor, expected_version=0)
 
     conn.execute.side_effect = db_errors.UniqueViolation()

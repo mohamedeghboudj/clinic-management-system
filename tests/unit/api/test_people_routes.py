@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
@@ -160,6 +161,40 @@ async def _exercise_endpoints() -> None:
             search_bill = await resp.json()
             assert len(search_bill["items"]) == 1
             assert search_bill["items"][0]["phone"] is None
+
+        await _exercise_invalid_payloads(client, base, sec_headers, payload)
+
+
+async def _exercise_invalid_payloads(
+    client: ClientSession,
+    base: str,
+    sec_headers: dict[str, str],
+    payload: Mapping[str, object],
+) -> None:
+    """Verify 422 validation responses for malformed patient requests."""
+    async with client.get(base + "/patients?limit=bad", headers=sec_headers) as resp:
+        assert resp.status == 422
+
+    async with client.post(
+        base + "/patients",
+        headers={**sec_headers, "Idempotency-Key": str(uuid4())},
+        data="{not-json",
+    ) as resp:
+        assert resp.status == 422
+
+    for bad_override in (
+        {"birth_date": "not-a-date"},
+        {"contact": "not-a-dict"},
+        {"birth_date": 12345},
+        {"given_name": 123},
+        {"contact": {"phone": 123, "email": None}},
+    ):
+        async with client.post(
+            base + "/patients",
+            headers={**sec_headers, "Idempotency-Key": str(uuid4())},
+            json={**payload, **bad_override},
+        ) as resp:
+            assert resp.status == 422
 
 
 def test_me_and_patient_endpoints_enforce_auth_validation_and_masking() -> None:

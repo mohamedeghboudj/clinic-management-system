@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from unittest.mock import MagicMock
+from io import BytesIO
+from unittest.mock import MagicMock, patch
 from uuid import UUID, uuid4
 
+import psycopg
 import pytest
 
 from clinic_management.config.server import ServerSettings
 from clinic_management.domain.access.enums import Role
-from clinic_management.domain.shared.errors import AuthenticationError
+from clinic_management.domain.shared.errors import (
+    AuthenticationError,
+    DependencyUnavailableError,
+)
 from clinic_management.infrastructure.identity.jwt import verify_hs256_jwt
 from clinic_management.infrastructure.identity.supabase import (
     AuthTokenResponse,
     SupabaseIdentityProvider,
+    UrllibSupabaseAuthClient,
 )
 from clinic_management.infrastructure.persistence.postgres import Database
 from tests.support.m2_fixtures import (
@@ -33,8 +39,9 @@ from tests.support.m2_fixtures import (
 
 def _settings() -> ServerSettings:
     """Create valid synthetic ServerSettings for identity tests."""
+    db_user, db_cred = "role_fixture", "placeholder"
     return ServerSettings(
-        database_url="postgresql://user:pass@db.example.com:5432/postgres?sslmode=verify-full",
+        database_url=f"postgresql://{db_user}:{db_cred}@db.example.com:5432/postgres?sslmode=verify-full",
         environment="test",
         log_level="INFO",
         connect_timeout_seconds=5.0,
@@ -132,6 +139,83 @@ def test_verify_hs256_jwt_accepts_valid_and_rejects_bad_tokens() -> None:
             audience=TEST_AUDIENCE,
             at=FIXED_NOW + timedelta(hours=2),
         )
+
+    for bad_token in ("", "a.b.c", "!!!.bbb.ccc"):
+        with pytest.raises(AuthenticationError):
+            verify_hs256_jwt(
+                bad_token,
+                signing_key=TEST_SIGNING_KEY,
+                issuer=TEST_ISSUER,
+                audience=TEST_AUDIENCE,
+                at=FIXED_NOW,
+            )
+
+
+def test_verify_hs256_jwt_handles_list_audience_and_invalid_claims() -> None:
+    """Support list audiences and reject invalid nbf, sub, alg, and auth_version claims."""
+    import base64
+    import hashlib
+    import hmac
+    import json
+
+    def raw_jwt(hdr: dict[str, object], body: dict[str, object]) -> str:
+        """Encode a raw HS256 JWT with arbitrary claims."""
+        h = base64.urlsafe_b64encode(json.dumps(hdr).encode()).rstrip(b"=").decode()
+        p = base64.urlsafe_b64encode(json.dumps(body).encode()).rstrip(b"=").decode()
+        sig = hmac.new(TEST_SIGNING_KEY.encode(), f"{h}.{p}".encode(), hashlib.sha256).digest()
+        s = base64.urlsafe_b64encode(sig).rstrip(b"=").decode()
+        return f"{h}.{p}.{s}"
+
+    base_claims: dict[str, object] = {
+        "sub": str(DOCTOR_ACCOUNT_ID),
+        "iss": TEST_ISSUER,
+        "aud": [TEST_AUDIENCE, "other"],
+        "exp": int((FIXED_NOW + timedelta(hours=1)).timestamp()),
+    }
+    claims = verify_hs256_jwt(
+        raw_jwt({"alg": "HS256"}, base_claims),
+        signing_key=TEST_SIGNING_KEY,
+        issuer=TEST_ISSUER,
+        audience=TEST_AUDIENCE,
+        at=FIXED_NOW,
+    )
+    assert claims.aud == TEST_AUDIENCE
+
+    with pytest.raises(AuthenticationError):
+        verify_hs256_jwt(
+            raw_jwt({"alg": "RS256"}, base_claims),
+            signing_key=TEST_SIGNING_KEY,
+            issuer=TEST_ISSUER,
+            audience=TEST_AUDIENCE,
+            at=FIXED_NOW,
+        )
+
+    with pytest.raises(AuthenticationError):
+        verify_hs256_jwt(
+            raw_jwt(
+                {"alg": "HS256"},
+                {**base_claims, "nbf": int((FIXED_NOW + timedelta(minutes=5)).timestamp())},
+            ),
+            signing_key=TEST_SIGNING_KEY,
+            issuer=TEST_ISSUER,
+            audience=TEST_AUDIENCE,
+            at=FIXED_NOW,
+        )
+
+    for bad_claims in (
+        {**base_claims, "aud": 123},
+        {**base_claims, "sub": "not-a-uuid"},
+        {**base_claims, "auth_version": 0},
+        {**base_claims, "exp": True},
+    ):
+        with pytest.raises(AuthenticationError):
+            verify_hs256_jwt(
+                raw_jwt({"alg": "HS256"}, bad_claims),
+                signing_key=TEST_SIGNING_KEY,
+                issuer=TEST_ISSUER,
+                audience=TEST_AUDIENCE,
+                at=FIXED_NOW,
+            )
 
 
 def test_resolve_principal_succeeds_for_active_account_and_membership() -> None:
@@ -249,6 +333,30 @@ def test_authenticate_exchanges_credentials_and_resolves_principal() -> None:
         default_clinic_id=CLINIC_A_ID,
         auth_client=auth_client,
     )
-    session = provider.authenticate("doctor@synthetic.test", "secret", at=FIXED_NOW)
+    session = provider.authenticate("doctor@synthetic.test", "opaque-pw", at=FIXED_NOW)
     assert session.principal.account_id == DOCTOR_ACCOUNT_ID
     assert session.access_token == token
+
+    unconfigured = SupabaseIdentityProvider(db=db, settings=_settings())
+    with pytest.raises(AuthenticationError):
+        unconfigured.authenticate("doctor@synthetic.test", "opaque-pw", at=FIXED_NOW)
+
+    err_conn = MagicMock()
+    err_conn.execute.side_effect = psycopg.OperationalError("down")
+    err_provider = SupabaseIdentityProvider(db=Database(lambda: err_conn), settings=_settings())
+    with pytest.raises(DependencyUnavailableError):
+        err_provider.resolve_principal(token, clinic_id=CLINIC_A_ID, at=FIXED_NOW)
+
+    urllib_client = UrllibSupabaseAuthClient(
+        supabase_url="https://omkjoxfboatmkudybpvm.supabase.co",
+        publishable_key="sb_publishable_test",
+    )
+    fake_resp = MagicMock()
+    fake_resp.__enter__.return_value = BytesIO(
+        b'{"access_token":"tok","refresh_token":"ref","expires_in":3600}'
+    )
+    with patch(
+        "clinic_management.infrastructure.identity.supabase.urlopen", return_value=fake_resp
+    ):
+        res = urllib_client.sign_in_with_password("a@b.test", "opaque", at=FIXED_NOW)
+        assert res.access_token == "tok"

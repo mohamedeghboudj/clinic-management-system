@@ -110,7 +110,14 @@ def test_get_membership_and_cross_clinic_isolation() -> None:
     assert membership is not None
     assert membership.roles == frozenset({Role.DOCTOR})
     assert repo.get_membership(DOCTOR_ACCOUNT_ID, CLINIC_B_ID) is None
+    assert repo.load_policy(CLINIC_B_ID).grants == ()
     assert repo.is_patient_visible(make_doctor_principal(), permission=Permission.PATIENT_READ)
     assert not repo.is_patient_visible(
         make_clinic_b_principal(), permission=Permission.PATIENT_READ
     )
+    assert not repo.is_patient_visible(
+        make_doctor_principal(), permission=Permission.PAYMENT_RECORD
+    )
+    membership_cursor.fetchone.return_value = None
+    assert repo.get_membership(DOCTOR_ACCOUNT_ID, CLINIC_A_ID) is None
+    assert not repo.is_patient_visible(make_doctor_principal(), permission=Permission.PATIENT_READ)
