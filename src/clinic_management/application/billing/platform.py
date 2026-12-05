@@ -7,8 +7,11 @@ from typing import Protocol
 from uuid import UUID
 
 from clinic_management.application.contracts.commands import command_digest
-from clinic_management.application.contracts.visit import CommandContext
-from clinic_management.application.ports.visit_transaction import VisitTransaction
+from clinic_management.application.contracts.visit import CommandContext, CommandReceipt
+from clinic_management.application.ports.visit_transaction import (
+    ReceiptRepository,
+    VisitTransaction,
+)
 from clinic_management.domain.shared.errors import ConflictError
 
 
@@ -77,6 +80,19 @@ def require_platform_receipt_code(error: ConflictError) -> ConflictError:
     if error.code != "IDEMPOTENCY_KEY_REUSED":
         return error
     return ConflictError(code="COMMAND_CONFLICT", message_key="command.key.conflict")
+
+
+def find_receipt(
+    receipts: ReceiptRepository, ctx: CommandContext, *, operation: str, digest: bytes
+) -> CommandReceipt | None:
+    """Use the platform lock and normalize legacy receipt conflicts at the billing boundary."""
+    try:
+        return receipts.lock_and_find(ctx, operation=operation, digest=digest)
+    except ConflictError as error:
+        normalized = require_platform_receipt_code(error)
+        if normalized is error:
+            raise
+        raise normalized from error
 
 
 def transaction_factory(

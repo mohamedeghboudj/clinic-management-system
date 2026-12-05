@@ -99,7 +99,7 @@ class InMemoryReceiptRepository(ReceiptRepository):
         if isinstance(row, _StoredReceipt):
             if row.operation != operation or not compare_digest(row.digest, digest):
                 raise ConflictError(
-                    code="IDEMPOTENCY_KEY_REUSED",
+                    code="COMMAND_CONFLICT",
                     message_key="command.key.conflict",
                 )
             return row.receipt

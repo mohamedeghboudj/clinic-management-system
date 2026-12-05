@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from hashlib import sha256
 
 
@@ -10,7 +11,7 @@ def command_digest(
     operation: str,
     target: str,
     version: int | None,
-    body: dict[str, object],
+    body: Mapping[str, object],
 ) -> bytes:
     """Hash normalized command components using the Sprint 2 wire contract.
 

@@ -76,6 +76,28 @@ class PostgresPaymentRepository(PaymentRepository):
         )
         return tuple(reversal_from_row(row) for row in rows)
 
+    def get_reversal(self, clinic_id: UUID, reversal_id: UUID) -> PaymentReversal | None:
+        """Load a reversal without exposing rows from another clinic.
+
+        Args:
+            clinic_id: Trusted tenant identifier.
+            reversal_id: Reversal identifier within that tenant.
+
+        Returns:
+            The reversal, or ``None`` when it is not visible.
+        """
+        row = fetch_one(
+            self._connection,
+            """
+            SELECT id, clinic_id, payment_id, amount, reason, reversed_at,
+                   reversed_by, idempotency_key
+            FROM clinic_app.payment_reversal
+            WHERE clinic_id = %s AND id = %s
+            """,
+            (clinic_id, reversal_id),
+        )
+        return None if row is None else reversal_from_row(row)
+
     def add(self, payment: Payment) -> None:
         """Insert one immutable payment into the active transaction.
 

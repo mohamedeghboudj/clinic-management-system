@@ -11,7 +11,11 @@ from clinic_management.desktop.clients.billing import BillingClient, RecoverySta
 from clinic_management.desktop.presenters.billing import BillingPresenter
 from clinic_management.desktop.views.billing import BillingView, BillingViewState
 from clinic_management.domain.billing.enums import InvoiceStatus, SettlementStatus
-from clinic_management.domain.shared.errors import ConflictError, NotFoundError
+from clinic_management.domain.shared.errors import (
+    ConflictError,
+    DependencyUnavailableError,
+    NotFoundError,
+)
 from tests.support.billing_fixtures import FIXED_TIME
 
 
@@ -20,6 +24,7 @@ class ViewTransport:
 
     def __init__(self) -> None:
         """Initialize an issued 1,000 DZD invoice projection."""
+        self.payment_outcome_unknown = False
         self.receipt = CommandReceipt(
             key=UUID(int=700),
             operation="BillingWorkflow.pay",
@@ -42,6 +47,11 @@ class ViewTransport:
     ) -> dict[str, object]:
         """Return synthetic wire DTOs and capture command headers/keys."""
         self.calls.append((method, path, (body, key, version)))
+        if self.payment_outcome_unknown and method == "POST" and path.endswith("/payments"):
+            self.payment_outcome_unknown = False
+            raise DependencyUnavailableError(
+                code="RETRY_EXHAUSTED", message_key="transport.retry.exhausted"
+            )
         if self.fail_next:
             self.fail_next = False
             raise ConflictError(code="CONFLICT", message_key="invoice.version.stale")
@@ -135,6 +145,7 @@ def test_view_issues_invoice_and_records_partial_payment() -> None:
     assert issued.state is BillingViewState.READY
     assert paid.presentation is not None
     assert paid.presentation.outstanding == "600.00 DZD"
+    assert paid.pending_payment_key is None
     assert transport.calls[0][0:2] == (
         "POST",
         "/invoices/00000000-0000-0000-0000-000000000050/issue",

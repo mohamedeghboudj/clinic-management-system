@@ -18,6 +18,7 @@ from clinic_management.application.billing._helpers import (
     stage_effects,
 )
 from clinic_management.application.billing._helpers import locked_payment as acquire_locked_payment
+from clinic_management.application.billing.platform import find_receipt
 from clinic_management.application.contracts.billing import InvoiceSummary
 from clinic_management.application.contracts.visit import CommandContext, CommandReceipt
 from clinic_management.application.ports.clock import Clock
@@ -84,8 +85,8 @@ class BillingWorkflowService(BillingWorkflow):
         )
         with self._transactions(clinic_id=ctx.principal.clinic_id) as tx:
             self._authorize(ctx.principal, Permission.BILLING_WRITE, patient_id=patient_id)
-            replay = tx.receipts.lock_and_find(
-                ctx, operation="BillingWorkflow.draft", digest=request_digest
+            replay = find_receipt(
+                tx.receipts, ctx, operation="BillingWorkflow.draft", digest=request_digest
             )
             if replay is not None:
                 return replay
@@ -125,8 +126,8 @@ class BillingWorkflowService(BillingWorkflow):
         with self._transactions(clinic_id=ctx.principal.clinic_id) as tx:
             invoice = tx.invoices.get(ctx.principal.clinic_id, invoice_id)
             self._authorize_for_invoice(ctx.principal, Permission.BILLING_WRITE, invoice)
-            replay = tx.receipts.lock_and_find(
-                ctx, operation="BillingWorkflow.issue", digest=request_digest
+            replay = find_receipt(
+                tx.receipts, ctx, operation="BillingWorkflow.issue", digest=request_digest
             )
             if replay is not None:
                 return replay
@@ -174,8 +175,8 @@ class BillingWorkflowService(BillingWorkflow):
         with self._transactions(clinic_id=ctx.principal.clinic_id) as tx:
             invoice = tx.invoices.get(ctx.principal.clinic_id, invoice_id)
             self._authorize_for_invoice(ctx.principal, Permission.PAYMENT_RECORD, invoice)
-            replay = tx.receipts.lock_and_find(
-                ctx, operation="BillingWorkflow.pay", digest=request_digest
+            replay = find_receipt(
+                tx.receipts, ctx, operation="BillingWorkflow.pay", digest=request_digest
             )
             if replay is not None:
                 return replay
@@ -231,8 +232,8 @@ class BillingWorkflowService(BillingWorkflow):
             payment = payment_by_id(tx.payments, ctx.principal.clinic_id, payment_id)
             invoice = tx.invoices.get(ctx.principal.clinic_id, payment.invoice_id)
             self._authorize_for_invoice(ctx.principal, Permission.PAYMENT_REVERSE, invoice)
-            replay = tx.receipts.lock_and_find(
-                ctx, operation="BillingWorkflow.reverse", digest=request_digest
+            replay = find_receipt(
+                tx.receipts, ctx, operation="BillingWorkflow.reverse", digest=request_digest
             )
             if replay is not None:
                 return replay

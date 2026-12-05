@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from hashlib import sha256
 from uuid import UUID
 
+from clinic_management.application.contracts.commands import command_digest
 from clinic_management.domain.access.enums import Permission
 from clinic_management.domain.clinical.medication import Medication
 from clinic_management.domain.clinical.prescription import PrescriptionItem
@@ -42,14 +41,7 @@ def clinical_command_digest(
     Returns:
         A 32-byte SHA-256 digest matching the infrastructure receipt store.
     """
-    canonical = json.dumps(
-        [operation, target, version, dict(body)],
-        sort_keys=True,
-        ensure_ascii=False,
-        allow_nan=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return sha256(canonical).digest()
+    return command_digest(operation, target, version, body)
 
 
 def _optional_str(mapping: Mapping[str, object], key: str, *, error_key: str) -> str | None:

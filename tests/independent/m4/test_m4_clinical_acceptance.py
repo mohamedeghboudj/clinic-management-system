@@ -344,7 +344,7 @@ def test_receipt_replay_conflict_visibility_and_metadata_only_events() -> None:
     assert len(store.snapshot().outbox_events) == 0
     with pytest.raises(ConflictError) as conflict:
         workflow.start(_context(assigned, key=key), appointment_id=APPOINTMENT_ID, note="Two")
-    assert conflict.value.code == "IDEMPOTENCY_KEY_REUSED"
+    assert conflict.value.code == "COMMAND_CONFLICT"
     assert (
         workflow.start(_context(assigned, key=key), appointment_id=APPOINTMENT_ID, note="One")
         == first

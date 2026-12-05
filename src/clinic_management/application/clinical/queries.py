@@ -25,6 +25,8 @@ from clinic_management.application.ports.visit_transaction import (
     TransactionFactory,
     VisitTransaction,
 )
+from clinic_management.domain.access.enums import Permission
+from clinic_management.domain.access.policy import ResourceContext
 from clinic_management.domain.access.principal import Principal
 from clinic_management.domain.clinical.amendment import ClinicalAmendment
 from clinic_management.domain.shared.errors import ClinicError, NotFoundError
@@ -43,6 +45,24 @@ def default_assigned_staff(
         if doc is not None:
             staff_ids.add(doc.staff_id)
     return frozenset(staff_ids)
+
+
+def _payment_get(payments: object, clinic_id: UUID, payment_id: UUID) -> object | None:
+    """Use the optional payment lookup extension without widening the port."""
+    getter = getattr(payments, "get", None)
+    return getter(clinic_id, payment_id) if callable(getter) else None
+
+
+def _billing_repositories(tx: VisitTransaction) -> tuple[object, object] | None:
+    """Return optional billing visibility adapters, failing closed when absent."""
+    try:
+        invoices = cast("object", tx.invoices)
+        payments = cast("object", tx.payments)
+    except AttributeError, NotImplementedError:
+        return None
+    if not callable(getattr(invoices, "get", None)) or not callable(getattr(payments, "get", None)):
+        return None
+    return invoices, payments
 
 
 class ClinicalQueries:
@@ -161,6 +181,17 @@ class ClinicalQueries:
         }
         prescription_ops = {"ClinicalWorkflow.prescribe", "PRESCRIPTION_ISSUED"}
         try:
+            if operation_or_event in {
+                "BillingWorkflow.draft",
+                "BillingWorkflow.issue",
+                "BillingWorkflow.pay",
+                "BillingWorkflow.reverse",
+                "INVOICE_DRAFTED",
+                "INVOICE_ISSUED",
+                "PAYMENT_RECORDED",
+                "PAYMENT_REVERSED",
+            }:
+                return self._billing_visible(principal, operation_or_event, entity_id)
             if operation_or_event in consultation_ops:
                 self.consultation(principal, consultation_id=entity_id)
                 return True
@@ -171,6 +202,50 @@ class ClinicalQueries:
         except ClinicError:
             return False
         return False
+
+    def _billing_visible(
+        self, principal: Principal, operation_or_event: str, entity_id: UUID
+    ) -> bool:
+        """Check whether a billing receipt or event belongs to an authorized clinic actor."""
+        clinic_id = principal.clinic_id
+        with self._transactions(clinic_id=clinic_id) as tx:
+            repositories = _billing_repositories(tx)
+            if repositories is None:
+                return False
+            invoices, payments = repositories
+            if operation_or_event in {"BillingWorkflow.pay", "PAYMENT_RECORDED"}:
+                payment = _payment_get(payments, clinic_id, entity_id)
+                invoice_id = getattr(payment, "invoice_id", None)
+            elif operation_or_event in {"BillingWorkflow.reverse", "PAYMENT_REVERSED"}:
+                getter = getattr(payments, "get_reversal", None)
+                reversal = getter(clinic_id, entity_id) if callable(getter) else None
+                payment = (
+                    _payment_get(payments, clinic_id, reversal.payment_id)
+                    if reversal is not None
+                    else None
+                )
+                invoice_id = getattr(payment, "invoice_id", None)
+            else:
+                invoice_id = entity_id
+            invoice_get = cast("object", getattr(invoices, "get", None))
+            invoice = (
+                invoice_get(clinic_id, invoice_id)
+                if callable(invoice_get) and invoice_id is not None
+                else None
+            )
+            if invoice is None:
+                return False
+            resolve_policy(self._policy, tx, clinic_id).require(
+                principal,
+                Permission.BILLING_READ,
+                ResourceContext(
+                    clinic_id=clinic_id,
+                    patient_id=invoice.patient_id,
+                    assigned_staff_ids=frozenset(),
+                    available_fields=frozenset(),
+                ),
+            )
+            return True
 
     def _prescription_visible(self, principal: Principal, prescription_id: UUID) -> bool:
         """Check whether *principal* may observe a clinical prescription event or receipt."""

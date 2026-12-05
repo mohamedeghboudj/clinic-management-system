@@ -37,6 +37,7 @@ from tests.support.billing_fixtures import (
 )
 from tests.support.billing_workflow import (
     WorkflowFactory,
+    WorkflowReceiptRepository,
     WorkflowSource,
     WorkflowState,
 )
@@ -402,3 +403,39 @@ def test_payment_balance_and_reversal_advance_invoice_version() -> None:
     assert after.net_paid.amount == Decimal("300.00")
     assert after.outstanding.amount == Decimal("700.00")
     assert state.lock_sequence[-2:] == ["invoice", "payment"]
+
+
+def test_draft_normalizes_legacy_receipt_conflict(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A legacy receipt port rejects changed payload through the production workflow."""
+    workflow = service()
+    args = context()
+    first = workflow.draft(
+        args,
+        patient_id=PATIENT_ID,
+        consultation_id=CONSULTATION_ID,
+        service_ids=SERVICE_IDS,
+    )
+
+    def legacy(*_args: object, **_kwargs: object) -> None:
+        """Model the historical receipt adapter rejecting the changed digest."""
+        raise ConflictError(code="IDEMPOTENCY_KEY_REUSED", message_key="old.conflict")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(WorkflowReceiptRepository, "lock_and_find", legacy)
+        with pytest.raises(ConflictError) as rejected:
+            workflow.draft(
+                args,
+                patient_id=PATIENT_ID,
+                consultation_id=CONSULTATION_ID,
+                service_ids=tuple(reversed(SERVICE_IDS)),
+            )
+        assert rejected.value.code == "COMMAND_CONFLICT"
+    assert (
+        workflow.draft(
+            args,
+            patient_id=PATIENT_ID,
+            consultation_id=CONSULTATION_ID,
+            service_ids=SERVICE_IDS,
+        )
+        == first
+    )
