@@ -17,7 +17,13 @@ from clinic_management.domain.shared.errors import (
     ConflictError,
     PersistenceError,
 )
-from tests.support.billing_fixtures import CLINIC_ID, FIXED_TIME, issued_invoice, money
+from tests.support.billing_fixtures import (
+    CLINIC_ID,
+    FIXED_TIME,
+    billing_snapshot,
+    issued_invoice,
+    money,
+)
 from tests.support.billing_workflow import WorkflowFactory, WorkflowSource, WorkflowState
 from tests.support.clock import FrozenClock
 from tests.support.ids import SequenceIdGenerator
@@ -28,7 +34,12 @@ def ledger() -> tuple[BillingWorkflowService, WorkflowFactory, UUID, int]:
     """Start each scenario with its own issued invoice for 1,000 DZD."""
     invoice = issued_invoice()
     factory = WorkflowFactory(WorkflowState(invoices={invoice.id: invoice}), WorkflowSource({}))
-    permissions = (Permission.PAYMENT_RECORD, Permission.PAYMENT_REVERSE, Permission.BILLING_READ)
+    permissions = (
+        Permission.PAYMENT_RECORD,
+        Permission.PAYMENT_REVERSE,
+        Permission.BILLING_READ,
+        Permission.BILLING_WRITE,
+    )
     policy = AccessPolicy(
         grants=tuple(
             RoleGrant(
@@ -97,6 +108,31 @@ def test_lost_response_and_actor_scoped_key(ledger: Ledger) -> None:
     assert workflow.balance(other.principal, invoice_id=invoice).outstanding == money("500")
     state = factory.state
     assert len(state.payments) == len(state.receipts) == len(state.events) == len(state.audit) == 2
+
+
+def test_issued_invoice_preserves_original_catalogue_prices(ledger: Ledger) -> None:
+    """Changing the catalogue between drafting and issuance preserves the quoted price."""
+    workflow, factory, _, _ = ledger
+    visit = billing_snapshot()
+    items = {item.service_id: item for item in visit.service_snapshots}
+    factory.source = WorkflowSource(items)
+    ctx = command(920)
+    draft = workflow.draft(
+        ctx,
+        patient_id=visit.patient_id,
+        consultation_id=visit.consultation_id,
+        service_ids=tuple(items),
+    )
+    factory.source = WorkflowSource(
+        {key: replace(item, unit_price=money("2000")) for key, item in items.items()}
+    )
+    workflow.issue(
+        command(921),
+        invoice_id=draft.resource_id,
+        expected_version=draft.resource_version,
+        due_on=FIXED_TIME.date(),
+    )
+    assert workflow.summary(ctx.principal, invoice_id=draft.resource_id).total == money("1000")
 
 
 def test_rollback_then_retry_and_replay_reversal(ledger: Ledger) -> None:
