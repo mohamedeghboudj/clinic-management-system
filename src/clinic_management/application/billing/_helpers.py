@@ -19,8 +19,8 @@ from clinic_management.domain.billing.invoice_line import InvoiceLine
 from clinic_management.domain.billing.payment import Payment
 from clinic_management.domain.billing.reversal import PaymentReversal
 from clinic_management.domain.shared.errors import (
+    ConcurrencyError,
     DependencyUnavailableError,
-    InvalidTransitionError,
     NotFoundError,
     ValidationError,
 )
@@ -67,14 +67,10 @@ class TransactionEffects(Protocol):
 
 @runtime_checkable
 class PaymentLookup(Protocol):
-    """Structural extension needed by reversal without changing the shared port."""
+    """Clinic-scoped payment lookup needed by reversal."""
 
     def get(self, clinic_id: UUID, payment_id: UUID) -> Payment | None:
         """Load a payment without a lock."""
-        ...
-
-    def get_for_update(self, clinic_id: UUID, payment_id: UUID) -> Payment | None:
-        """Load and lock a payment after its parent invoice is locked."""
         ...
 
 
@@ -205,41 +201,38 @@ def locked_payment(
     payments: PaymentRepository,
     clinic_id: UUID,
     payment_id: UUID,
+    invoice_id: UUID,
 ) -> Payment:
-    """Acquire the payment lock after the parent invoice lock.
+    """Re-read an immutable payment under its parent invoice lock.
 
     Args:
         payments: Transaction-scoped payment repository.
         clinic_id: Trusted clinic identifier.
         payment_id: Payment identifier.
+        invoice_id: Identifier of the already locked parent invoice.
 
     Returns:
-        The locked payment.
+        The clinic-scoped payment belonging to the locked invoice.
 
     Raises:
         NotFoundError: If the payment is not visible in the clinic.
-        DependencyUnavailableError: If the adapter lacks payment locking.
+        DependencyUnavailableError: If the adapter lacks payment lookup.
     """
     lookup = payment_lookup(payments)
-    payment = lookup.get_for_update(clinic_id, payment_id)
-    if payment is not None:
+    payment = lookup.get(clinic_id, payment_id)
+    if payment is not None and payment.invoice_id == invoice_id:
         return payment
-    if lookup.get(clinic_id, payment_id) is not None:
-        raise DependencyUnavailableError(
-            code="DEPENDENCY_UNAVAILABLE",
-            message_key="payment.locking.unavailable",
-        )
     raise NotFoundError(code="NOT_FOUND", message_key="payment.not_found")
 
 
 def payment_lookup(payments: PaymentRepository) -> PaymentLookup:
-    """Require the reviewed adapter extension for payment reversals.
+    """Require clinic-scoped payment lookup for reversals.
 
     Args:
         payments: Transaction-scoped payment repository.
 
     Returns:
-        The adapter's structural lookup and locking surface.
+        The adapter's structural lookup surface.
 
     Raises:
         DependencyUnavailableError: If the extension is unavailable.
@@ -247,7 +240,7 @@ def payment_lookup(payments: PaymentRepository) -> PaymentLookup:
     if not isinstance(payments, PaymentLookup):
         raise DependencyUnavailableError(
             code="DEPENDENCY_UNAVAILABLE",
-            message_key="payment.locking.unavailable",
+            message_key="payment.lookup.unavailable",
         )
     return payments
 
@@ -266,7 +259,7 @@ def check_version(invoice: Invoice, expected_version: int) -> None:
     if type(expected_version) is not int or expected_version < 0:
         raise ValidationError(code="INVALID_VALUE", message_key="entity.version.invalid")
     if invoice.version != expected_version:
-        raise InvalidTransitionError(code="STALE_VERSION", message_key="entity.version.stale")
+        raise ConcurrencyError(code="STALE_VERSION", message_key="entity.version.stale")
 
 
 def require_uuid_tuple(values: tuple[UUID, ...], message_key: str) -> None:

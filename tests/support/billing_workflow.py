@@ -204,15 +204,13 @@ class WorkflowInvoiceRepository(InvoiceRepository):
 class WorkflowPaymentRepository(PaymentRepository):
     """Persist detached immutable payment and reversal records."""
 
-    def __init__(self, state: WorkflowState, *, supports_locking: bool = True) -> None:
-        """Bind payment storage to state and configure reversal locking.
+    def __init__(self, state: WorkflowState) -> None:
+        """Bind payment storage to state.
 
         Args:
             state: Mutable billing state.
-            supports_locking: Whether the structural reversal lock is exposed.
         """
         self._state = state
-        self._supports_locking = supports_locking
 
     def list_for_invoice(self, clinic_id: UUID, invoice_id: UUID) -> tuple[Payment, ...]:
         """Return detached payments for one clinic-scoped invoice."""
@@ -262,13 +260,6 @@ class WorkflowPaymentRepository(PaymentRepository):
             return None
         return deepcopy(payment)
 
-    def get_for_update(self, clinic_id: UUID, payment_id: UUID) -> Payment | None:
-        """Return a detached payment after recording its lock."""
-        if not self._supports_locking:
-            return None
-        self._state.lock_sequence.append("payment")
-        return self.get(clinic_id, payment_id)
-
 
 class WorkflowNumberGenerator(InvoiceNumberGenerator):
     """Allocate deterministic clinic/year invoice numbers in fake state."""
@@ -298,7 +289,6 @@ class WorkflowTransaction:
         source: BillableVisitSource,
         *,
         fail_event: bool = False,
-        supports_payment_locking: bool = True,
     ) -> None:
         """Bind repositories and transaction options to shared state.
 
@@ -306,21 +296,16 @@ class WorkflowTransaction:
             state: Mutable synthetic billing state.
             source: Billable visit snapshot source.
             fail_event: Raise a persistence error when staging the outbox event.
-            supports_payment_locking: Expose the reversal lock capability.
         """
         self._state = state
         self._source = source
         self._fail_event = fail_event
-        self._supports_payment_locking = supports_payment_locking
         self._snapshot: WorkflowState | None = None
         self._committed = False
 
         self._receipts = WorkflowReceiptRepository(state)
         self._invoices = WorkflowInvoiceRepository(state)
-        self._payments = WorkflowPaymentRepository(
-            state,
-            supports_locking=supports_payment_locking,
-        )
+        self._payments = WorkflowPaymentRepository(state)
         self._numbers = WorkflowNumberGenerator(state)
 
     def __enter__(self) -> Self:
@@ -398,7 +383,6 @@ class WorkflowFactory:
         source: BillableVisitSource,
         *,
         fail_event: bool = False,
-        supports_payment_locking: bool = True,
     ) -> None:
         """Bind factory configuration.
 
@@ -406,12 +390,10 @@ class WorkflowFactory:
             state: Shared mutable fake state.
             source: Billable visit source.
             fail_event: Whether every transaction fails while staging events.
-            supports_payment_locking: Whether reversal locking is available.
         """
         self.state = state
         self.source = source
         self.fail_event = fail_event
-        self.supports_payment_locking = supports_payment_locking
 
     def __call__(self, *, clinic_id: UUID) -> VisitTransaction:
         """Return a new clinic-scoped fake transaction."""
@@ -422,6 +404,5 @@ class WorkflowFactory:
                 self.state,
                 self.source,
                 fail_event=self.fail_event,
-                supports_payment_locking=self.supports_payment_locking,
             ),
         )

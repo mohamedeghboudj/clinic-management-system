@@ -242,7 +242,7 @@ class BillingWorkflowService(BillingWorkflow):
                 raise NotFoundError(code="NOT_FOUND", message_key="invoice.not_found")
             check_version(locked_invoice, expected_version)
             locked_payment = acquire_locked_payment(
-                tx.payments, ctx.principal.clinic_id, payment_id
+                tx.payments, ctx.principal.clinic_id, payment_id, locked_invoice.id
             )
             existing = tx.payments.list_reversals(ctx.principal.clinic_id, payment_id)
             validate_reversal(locked_payment, amount, existing)

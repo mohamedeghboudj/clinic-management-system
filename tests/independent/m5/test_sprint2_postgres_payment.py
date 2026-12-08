@@ -25,25 +25,7 @@ def test_two_sessions_submitting_same_command_commit_one_payment() -> None:
     clinic = UUID(os.environ["CLINIC_TEST_CLINIC"])
     db = database(load_server_settings(os.environ))
     fixture = Fixture(db, clinic)
-    invoice, key = uuid4(), uuid4()
-    with db.session(clinic) as conn:
-        seed = conn.execute(
-            "SELECT i.patient_id FROM clinic_app.invoice i JOIN clinic_app.clinic c "
-            "ON c.id=i.clinic_id WHERE i.clinic_id=%s AND i.id=%s AND c.name=%s",
-            (clinic, fixture.invoice_id, f"platform-test-{clinic}"),
-        ).fetchone()
-        assert seed is not None, "Expected a clinic created by race_fixture_setup.sql"
-        conn.execute(
-            "INSERT INTO clinic_app.invoice (clinic_id,id,patient_id,currency,status,number,"
-            "issued_at,due_on) VALUES (%s,%s,%s,'DZD','ISSUED',%s,now(),CURRENT_DATE+1)",
-            (clinic, invoice, seed["patient_id"], str(invoice)),
-        )
-        conn.execute(
-            "INSERT INTO clinic_app.invoice_line (clinic_id,id,invoice_id,position,description,"
-            "quantity,unit_price,discount_amount,tax_rate) VALUES (%s,%s,%s,0,'Test',1,1000,0,0)",
-            (clinic, uuid4(), invoice),
-        )
-        conn.commit()
+    invoice, key = fixture.new_invoice(), uuid4()
 
     service = workflow(db, clinic)
     barrier = Barrier(2)

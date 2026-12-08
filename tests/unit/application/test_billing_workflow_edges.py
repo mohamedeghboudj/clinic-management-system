@@ -7,6 +7,7 @@ from uuid import UUID
 
 import pytest
 
+from clinic_management.application.billing._helpers import locked_payment
 from clinic_management.application.billing.workflow import BillingWorkflowService
 from clinic_management.application.contracts.paging import PageRequest
 from clinic_management.domain.access.enums import Permission
@@ -14,9 +15,8 @@ from clinic_management.domain.access.policy import AccessPolicy
 from clinic_management.domain.billing.enums import PaymentMethod
 from clinic_management.domain.billing.reversal import PaymentReversal
 from clinic_management.domain.shared.errors import (
+    ConcurrencyError,
     ConflictError,
-    DependencyUnavailableError,
-    InvalidTransitionError,
     NotFoundError,
     PermissionDeniedError,
     PersistenceError,
@@ -46,15 +46,12 @@ from tests.unit.application.test_billing_workflow import context, policy, princi
 def build_workflow(
     state: WorkflowState,
     permissions: tuple[Permission, ...],
-    *,
-    supports_payment_locking: bool = True,
 ) -> BillingWorkflowService:
     """Build a deterministic workflow for an edge-case scenario.
 
     Args:
         state: Mutable synthetic state used by the transaction fake.
         permissions: Explicit billing permissions granted to the principal.
-        supports_payment_locking: Whether reversal locking is available.
 
     Returns:
         A billing workflow bound to synthetic collaborators.
@@ -62,11 +59,7 @@ def build_workflow(
     snapshot = billing_snapshot()
     source = WorkflowSource({item.service_id: item for item in snapshot.service_snapshots})
     return BillingWorkflowService(
-        WorkflowFactory(
-            state,
-            source,
-            supports_payment_locking=supports_payment_locking,
-        ),
+        WorkflowFactory(state, source),
         policy(*permissions),
         FrozenClock(current=FIXED_TIME),
         SequenceIdGenerator(tuple(UUID(int=value) for value in range(80, 130))),
@@ -239,7 +232,7 @@ def test_missing_invoice_and_stale_versions_are_rejected() -> None:
             method=PaymentMethod.CASH,
             expected_version=-1,
         )
-    with pytest.raises(InvalidTransitionError):
+    with pytest.raises(ConcurrencyError) as stale:
         workflow.pay(
             context(6560),
             invoice_id=invoice_id,
@@ -247,6 +240,7 @@ def test_missing_invoice_and_stale_versions_are_rejected() -> None:
             method=PaymentMethod.CASH,
             expected_version=99,
         )
+    assert stale.value.code == "STALE_VERSION"
 
 
 def test_payment_lookup_and_summary_paths_handle_empty_state() -> None:
@@ -345,8 +339,8 @@ def test_missing_invoice_and_empty_summary_paths_are_rejected() -> None:
         )
 
 
-def test_reversal_requires_payment_lock_capability() -> None:
-    """Reversal fails safely when the injected adapter lacks payment locking."""
+def test_reversal_uses_invoice_lock_without_payment_lock() -> None:
+    """Reversal succeeds when the payment adapter cannot lock its rows."""
     state = WorkflowState()
     workflow = build_workflow(
         state,
@@ -356,7 +350,6 @@ def test_reversal_requires_payment_lock_capability() -> None:
             Permission.PAYMENT_RECORD,
             Permission.PAYMENT_REVERSE,
         ),
-        supports_payment_locking=False,
     )
     invoice_id = create_issued_invoice(workflow, 640)
     paid = workflow.pay(
@@ -367,12 +360,16 @@ def test_reversal_requires_payment_lock_capability() -> None:
         expected_version=1,
     )
 
-    with pytest.raises(DependencyUnavailableError):
-        workflow.reverse(
-            context(646),
-            payment_id=paid.resource_id,
-            amount=money("100"),
-            reason="Synthetic correction",
-            expected_version=2,
-        )
-    assert state.reversals == {}
+    receipt = workflow.reverse(
+        context(646),
+        payment_id=paid.resource_id,
+        amount=money("100"),
+        reason="Synthetic correction",
+        expected_version=2,
+    )
+    assert receipt.resource_version == 3
+    assert len(state.reversals) == 1
+    assert state.lock_sequence[-1:] == ["invoice"]
+
+    with pytest.raises(NotFoundError):
+        locked_payment(WorkflowPaymentRepository(state), CLINIC_ID, paid.resource_id, UUID(int=999))

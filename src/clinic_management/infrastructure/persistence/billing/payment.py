@@ -195,29 +195,3 @@ class PostgresPaymentRepository(PaymentRepository):
             (clinic_id, payment_id),
         )
         return None if row is None else payment_from_row(row)
-
-    def get_for_update(self, clinic_id: UUID, payment_id: UUID) -> Payment | None:
-        """Load and lock a payment for reversal within the active transaction.
-
-        This helper is intentionally not added to the shared public protocol in
-        this checkpoint because the published port does not yet expose it.
-
-        Args:
-            clinic_id: Trusted tenant identifier.
-            payment_id: Payment identifier within that tenant.
-
-        Returns:
-            The locked payment, or None when it is not visible.
-        """
-        row = fetch_one(
-            self._connection,
-            """
-            SELECT id, clinic_id, invoice_id, amount, method, received_at,
-                   received_by, idempotency_key, external_reference
-            FROM clinic_app.payment
-            WHERE clinic_id = %s AND id = %s
-            FOR UPDATE
-            """,
-            (clinic_id, payment_id),
-        )
-        return None if row is None else payment_from_row(row)

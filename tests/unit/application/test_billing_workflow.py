@@ -402,7 +402,7 @@ def test_payment_balance_and_reversal_advance_invoice_version() -> None:
     assert reversed_receipt.resource_version == 3
     assert after.net_paid.amount == Decimal("300.00")
     assert after.outstanding.amount == Decimal("700.00")
-    assert state.lock_sequence[-2:] == ["invoice", "payment"]
+    assert state.lock_sequence[-1:] == ["invoice"]
 
 
 def test_draft_normalizes_legacy_receipt_conflict(monkeypatch: pytest.MonkeyPatch) -> None:

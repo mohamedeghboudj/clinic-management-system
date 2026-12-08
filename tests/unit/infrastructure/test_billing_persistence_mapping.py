@@ -346,11 +346,10 @@ def test_payment_repository_adds_payment_and_reversal() -> None:
     assert "INSERT INTO clinic_app.payment_reversal" in connection.used_cursors[1].statements[0][0]
 
 
-def test_payment_repository_lookup_and_lock_paths() -> None:
-    """Payment lookup and lock adapters preserve clinic-scoped SQL predicates."""
+def test_payment_repository_lookup_paths() -> None:
+    """Payment lookup uses a clinic-scoped read without a row lock."""
     connection = FakeConnection(
         [
-            FakeCursor([payment_row()]),
             FakeCursor([payment_row()]),
             FakeCursor([]),
         ]
@@ -358,9 +357,8 @@ def test_payment_repository_lookup_and_lock_paths() -> None:
     repository = PostgresPaymentRepository(connection)
 
     assert repository.get(CLINIC_ID, PAYMENT_ID) is not None
-    assert repository.get_for_update(CLINIC_ID, PAYMENT_ID) is not None
     assert repository.get(CLINIC_ID, UUID(int=999)) is None
-    assert "FOR UPDATE" in connection.used_cursors[1].statements[0][0]
+    assert all("FOR UPDATE" not in cursor.statements[0][0] for cursor in connection.used_cursors)
 
 
 def test_payment_repository_lists_scoped_rows() -> None:
