@@ -2,8 +2,8 @@
 
 **Branch:** `feature/s2-identity-patients`  
 **Base Commit:** `0f3362c` (PR #54)  
-**Verified Code Commit:** `2549c51`  
-**Database Revision:** `20261130211329`  
+**Verified Code Commit:** `e0c3db0` + review-fix tests  
+**Database Revision:** `20261209104500` (`revoked_session` added on top of `20261130211329`)  
 **Synthetic Environment Aliases:**
 - Hosted API: `https://clinic-management-system-a5zx.onrender.com/api/v1`
 - Hosted Supabase Auth: `https://omkjoxfboatmkudybpvm.supabase.co` (publishable key only; no secrets committed)
@@ -24,11 +24,12 @@
 | Check | Command | Observed Result |
 |---|---|---|
 | Hosted platform readiness | `python -m scripts.check_hosted_platform` | Passed (`Readiness OK. Anonymous staff HTTP and WebSocket requests both returned 401.`) |
-| Test suite + branch coverage | `python -m pytest --cov --cov-report=json -q` | `834 passed, 1 skipped` (`96.99%` total coverage; 1 skipped is `tests/integration/test_platform_postgres.py:169` requiring isolated remote race fixture) |
+| Test suite + branch coverage | `python -m pytest --cov --cov-report=json -q` | `836 passed, 1 skipped` (`96.55%` total coverage; 1 skipped is `tests/integration/test_platform_postgres.py:169` requiring isolated remote race fixture) |
 | Per-module coverage | `python -m scripts.check_coverage` | Passed (0 modules below 80%) |
-| Formatting | `python -m ruff format --check src tests scripts` | Passed (223 files formatted) |
+| Formatting | `python -m ruff format --check src tests scripts` | Passed (224 files formatted) |
 | Linting | `python -m ruff check src tests scripts` | Passed (0 errors) |
-| Type checking | `python -m mypy` | Passed (`Success: no issues found in 219 source files`) |
+| Type checking | `python -m mypy` | Passed (`Success: no issues found in 220 source files`) |
+| Dependency audit | `python -m pip_audit --requirement requirements-dev.txt --disable-pip` | `filelock 4.2.6` (30 CVEs fixed in `4.3.0`; PR #57 not yet merged into `main`) |
 | Architecture & docstrings | `python -m scripts.check_source` | Passed (`0 violation(s)`) |
 | Repository hygiene | `python -m scripts.check_repository` | Passed (`Forbidden tracked artifacts: 0`) |
 | Workflow contracts | `python -m scripts.check_workflows` | Passed (`0 violation(s)`) |
