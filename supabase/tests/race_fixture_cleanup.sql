@@ -10,6 +10,7 @@ BEGIN
         AND a.username='platform-test-'||tenant;
     DELETE FROM outbox_event WHERE clinic_id=tenant;
     DELETE FROM audit_entry WHERE clinic_id=tenant;
+    DELETE FROM payment_reversal WHERE clinic_id=tenant;
     DELETE FROM payment WHERE clinic_id=tenant;
     DELETE FROM command_receipt WHERE clinic_id=tenant;
     DELETE FROM invoice_line WHERE clinic_id=tenant;

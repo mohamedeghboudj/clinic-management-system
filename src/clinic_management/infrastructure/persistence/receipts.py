@@ -1,6 +1,5 @@
 """Actor-scoped receipt storage and serialized command replay."""
 
-import json
 from hashlib import sha256
 from hmac import compare_digest
 from uuid import UUID
@@ -26,20 +25,6 @@ _RESULT_TYPES = {
     "BillingWorkflow.pay": "payment",
     "BillingWorkflow.reverse": "payment_reversal",
 }
-
-
-def command_digest(
-    operation: str, target: str, version: int | None, body: dict[str, object]
-) -> bytes:
-    """Hash normalized wire fields after validation, independent of JSON object ordering."""
-    canonical = json.dumps(
-        [operation, target, version, body],
-        sort_keys=True,
-        ensure_ascii=False,
-        allow_nan=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return sha256(canonical).digest()
 
 
 def receipt_from(row: DictRow) -> CommandReceipt:
