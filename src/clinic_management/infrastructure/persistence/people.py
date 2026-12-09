@@ -27,6 +27,7 @@ from clinic_management.domain.shared.errors import (
     ConcurrencyError,
     ConflictError,
     NotFoundError,
+    PermissionDeniedError,
     ValidationError,
 )
 from clinic_management.infrastructure.persistence.postgres import Session
@@ -163,35 +164,19 @@ class PostgresPersonRepository(PersonRepository):
             raise ConflictError(code="CONFLICT", message_key="person.duplicate") from exc
 
     def save(self, person: Person, *, expected_version: int) -> None:
-        """Update an existing Person with optimistic concurrency verification."""
-        addr = person.address
-        cursor = self.conn.execute(
-            "UPDATE clinic_app.person SET given_name = %s, family_name = %s, birth_date = %s, "
-            "phone = %s, email = %s, address_line1 = %s, city = %s, region = %s, "
-            "postal_code = %s, country_code = %s, version = version + 1 "
-            "WHERE id = %s AND version = %s",
-            (
-                person.given_name,
-                person.family_name,
-                person.birth_date,
-                person.contact.phone,
-                person.contact.email,
-                addr.line1 if addr else None,
-                addr.city if addr else None,
-                addr.region if addr else None,
-                addr.postal_code if addr else None,
-                addr.country_code if addr else None,
-                person.id,
-                expected_version,
-            ),
+        """Reject shared-person updates because editing is deferred in Sprint 2.
+
+        ``clinic_runtime`` intentionally has ``SELECT`` and ``INSERT`` privileges
+        on ``clinic_app.person`` without ``UPDATE``. Callers must use
+        registration and read/search workflows in this increment.
+
+        Raises:
+            PermissionDeniedError: Always raised to indicate person editing is deferred.
+        """
+        raise PermissionDeniedError(
+            code="OPERATION_UNSUPPORTED",
+            message_key="person.update.deferred",
         )
-        if cursor.rowcount == 0:
-            exists = self.conn.execute(
-                "SELECT 1 FROM clinic_app.person WHERE id = %s", (person.id,)
-            ).fetchone()
-            if exists:
-                raise ConcurrencyError(code="STALE_VERSION", message_key="entity.version.stale")
-            raise NotFoundError(code="NOT_FOUND", message_key="person.not_found")
 
 
 class PostgresPatientRepository(PatientRepository):

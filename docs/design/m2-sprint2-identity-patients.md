@@ -31,6 +31,7 @@ M2 does not recreate or alter M1's `Database`, `PostgresTransactions`, `Platform
 
 - `PostgresPersonRepository`, `PostgresPatientRepository`, and `PostgresStaffRepository` operate strictly on M1's supplied `Session` connection and never open independent transactions.
 - **Clinic scoping:** Every query filters by `clinic_id`, reinforced by PostgreSQL RLS (`clinic.tenant`). `PersonRepository.get(clinic_id, person_id)` only returns a `Person` linked to a `patient` or `staff` in `clinic_id`.
+- **Person update boundary:** Shared `clinic_app.person` editing is deferred in Sprint 2 (`clinic_runtime` has `SELECT` and `INSERT` only). `PostgresPersonRepository.save()` raises `PermissionDeniedError(code="OPERATION_UNSUPPORTED", message_key="person.update.deferred")` without issuing an `UPDATE`.
 - **Optimistic concurrency:** `save(..., expected_version=...)` checks `version = expected_version` and increments `version = version + 1`, raising `ConcurrencyError` on stale version and `NotFoundError` when the row is absent.
 - **Patient search:** Keyset/cursor-bounded pagination (`ORDER BY patient_number ASC, id ASC`, default limit 25, max 100) using base64url-encoded opaque cursors bound to `(clinic_id, query)`.
 

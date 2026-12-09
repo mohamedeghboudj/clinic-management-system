@@ -17,6 +17,7 @@ from clinic_management.domain.shared.errors import (
     ConcurrencyError,
     ConflictError,
     NotFoundError,
+    PermissionDeniedError,
     ValidationError,
 )
 from clinic_management.infrastructure.persistence.people import (
@@ -58,17 +59,12 @@ def test_person_repository_crud_and_clinic_visibility() -> None:
         repo.add(person)
 
     conn.execute.side_effect = None
-    conn.execute.return_value.rowcount = 0
-    conn.execute.return_value.fetchone.return_value = {"1": 1}
-    with pytest.raises(ConcurrencyError):
+    conn.execute.reset_mock()
+    with pytest.raises(PermissionDeniedError) as exc_info:
         repo.save(person, expected_version=0)
-
-    conn.execute.return_value.fetchone.return_value = None
-    with pytest.raises(NotFoundError):
-        repo.save(person, expected_version=0)
-
-    conn.execute.return_value.rowcount = 1
-    repo.save(person, expected_version=0)
+    assert exc_info.value.code == "OPERATION_UNSUPPORTED"
+    assert exc_info.value.message_key == "person.update.deferred"
+    conn.execute.assert_not_called()
 
 
 def test_patient_repository_search_pagination_and_concurrency() -> None:
