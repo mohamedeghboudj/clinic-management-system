@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from clinic_management.domain.shared.errors import (
     AuthenticationError,
+    ConfigurationError,
     DependencyUnavailableError,
 )
 from clinic_management.infrastructure.identity.jwt import JwksClient, verify_es256_jwks_jwt
@@ -99,6 +100,19 @@ def test_es256_jwks_verification_rotation_and_fail_closed() -> None:
     with pytest.raises(DependencyUnavailableError):
         verify_es256_jwks_jwt(
             tok1, jwks_client=failing_jwks, issuer=TEST_ISSUER, audience=TEST_AUDIENCE, at=FIXED_NOW
+        )
+
+    with pytest.raises(ConfigurationError):
+        JwksClient(jwks_url="http://insecure.test/jwks.json")
+    with pytest.raises(ConfigurationError):
+        JwksClient(jwks_url=f"{TEST_ISSUER}/.well-known/jwks.json", cache_ttl_seconds=0)
+    with pytest.raises(AuthenticationError):
+        verify_es256_jwks_jwt(
+            "bad-token",
+            jwks_client=jwks_client,
+            issuer=TEST_ISSUER,
+            audience=TEST_AUDIENCE,
+            at=FIXED_NOW,
         )
 
     db = _mock_db(
