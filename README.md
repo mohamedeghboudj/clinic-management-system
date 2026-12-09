@@ -1,7 +1,8 @@
 # Clinic Management System
 
 Python desktop and modular backend project for clinic staff. The authoritative
-database will be remote PostgreSQL; Sprint 1 foundation commands use memory only.
+database is hosted PostgreSQL on Supabase. The shared development API runs on Render.
+See the [desktop configuration](.env.example) and [hosted integration runbook](docs/runbooks/connected-platform.md).
 
 The model demo connects registration, scheduling, clinical history and billing in memory.
 
