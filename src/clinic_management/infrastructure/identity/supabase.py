@@ -126,7 +126,6 @@ class SupabaseIdentityProvider(IdentityProvider):
         self.jwks_client = jwks_client or JwksClient(
             jwks_url=f"{settings.token_issuer.rstrip('/')}/.well-known/jwks.json"
         )
-        self._revoked_sessions: dict[UUID, datetime] = {}
 
     def authenticate(
         self,
@@ -191,11 +190,18 @@ class SupabaseIdentityProvider(IdentityProvider):
         """Verify the token, account, active clinic membership, and roles."""
         require_utc(at)
         claims = self._verify_token(access_token, at=at)
-        if claims.session_id is not None and claims.session_id in self._revoked_sessions:
-            raise AuthenticationError(code="UNAUTHENTICATED", message_key="auth.session.revoked")
 
         try:
             with self.db.session(clinic_id) as conn:
+                if claims.session_id is not None:
+                    revoked = conn.execute(
+                        "SELECT 1 FROM clinic_app.revoked_session WHERE session_id = %s",
+                        (claims.session_id,),
+                    ).fetchone()
+                    if revoked:
+                        raise AuthenticationError(
+                            code="UNAUTHENTICATED", message_key="auth.session.revoked"
+                        )
                 account = conn.execute(
                     "SELECT id, enabled, auth_version FROM clinic_app.account WHERE id = %s",
                     (claims.sub,),
@@ -243,8 +249,21 @@ class SupabaseIdentityProvider(IdentityProvider):
         )
 
     def revoke(self, session_id: UUID, *, at: datetime) -> None:
-        """Revoke a session by ID so subsequent token resolutions are rejected."""
+        """Persist session revocation durably so all API processes reject the session."""
         require_utc(at)
-        if session_id in self._revoked_sessions:
-            raise AuthenticationError(code="UNAUTHENTICATED", message_key="session.already_revoked")
-        self._revoked_sessions[session_id] = at
+        try:
+            with self.db.session() as conn:
+                conn.execute(
+                    "INSERT INTO clinic_app.revoked_session (session_id, revoked_at) "
+                    "VALUES (%s, %s)",
+                    (session_id, at),
+                )
+                conn.commit()
+        except psycopg.errors.UniqueViolation as exc:
+            raise AuthenticationError(
+                code="UNAUTHENTICATED", message_key="session.already_revoked"
+            ) from exc
+        except psycopg.OperationalError as exc:
+            raise DependencyUnavailableError(
+                code="DEPENDENCY_UNAVAILABLE", message_key="db.unavailable"
+            ) from exc
