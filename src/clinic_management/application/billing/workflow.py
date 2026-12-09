@@ -10,10 +10,10 @@ from clinic_management.application.billing._helpers import (
     advance_invoice_version,
     check_version,
     digest,
+    find_payment,
     ledger,
     line_from_snapshot,
     money_payload,
-    payment_by_id,
     require_uuid_tuple,
     stage_effects,
 )
@@ -229,9 +229,15 @@ class BillingWorkflowService(BillingWorkflow):
             {"amount": money_payload(amount), "reason": reason.strip()},
         )
         with self._transactions(clinic_id=ctx.principal.clinic_id) as tx:
-            payment = payment_by_id(tx.payments, ctx.principal.clinic_id, payment_id)
-            invoice = tx.invoices.get(ctx.principal.clinic_id, payment.invoice_id)
+            payment = find_payment(tx.payments, ctx.principal.clinic_id, payment_id)
+            invoice = (
+                tx.invoices.get(ctx.principal.clinic_id, payment.invoice_id)
+                if payment is not None
+                else None
+            )
             self._authorize_for_invoice(ctx.principal, Permission.PAYMENT_REVERSE, invoice)
+            if payment is None:
+                raise NotFoundError(code="NOT_FOUND", message_key="payment.not_found")
             replay = find_receipt(
                 tx.receipts, ctx, operation="BillingWorkflow.reverse", digest=request_digest
             )

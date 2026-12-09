@@ -187,9 +187,14 @@ class PaymentRepositoryFake(PaymentRepository):
         item = self.store.read_collection("payments").get(payment_id)
         return deepcopy(item) if isinstance(item, Payment) and item.clinic_id == clinic_id else None
 
-    def get_for_update(self, clinic_id: UUID, payment_id: UUID) -> Payment | None:
-        """Return one payment through the synthetic lock boundary."""
-        return self.get(clinic_id, payment_id)
+    def get_reversal(self, clinic_id: UUID, reversal_id: UUID) -> PaymentReversal | None:
+        """Return a detached reversal visible within the requested clinic."""
+        item = self.store.read_collection("reversals").get(reversal_id)
+        return (
+            deepcopy(item)
+            if isinstance(item, PaymentReversal) and item.clinic_id == clinic_id
+            else None
+        )
 
 
 class NumberGeneratorFake(InvoiceNumberGenerator):

@@ -171,12 +171,12 @@ def ledger(
     return posted, reversals
 
 
-def payment_by_id(
+def find_payment(
     payments: PaymentRepository,
     clinic_id: UUID,
     payment_id: UUID,
-) -> Payment:
-    """Find a payment through the adapter's structural lookup capability.
+) -> Payment | None:
+    """Look up a payment without exposing absence before authorization.
 
     Args:
         payments: Transaction-scoped payment repository.
@@ -184,17 +184,13 @@ def payment_by_id(
         payment_id: Payment identifier.
 
     Returns:
-        The payment needed to discover its parent invoice.
+        The payment needed to discover its parent invoice, if visible.
 
     Raises:
-        NotFoundError: If the payment is not visible in the clinic.
         DependencyUnavailableError: If the adapter lacks the lookup extension.
     """
     lookup = payment_lookup(payments)
-    payment = lookup.get(clinic_id, payment_id)
-    if payment is None:
-        raise NotFoundError(code="NOT_FOUND", message_key="payment.not_found")
-    return payment
+    return lookup.get(clinic_id, payment_id)
 
 
 def locked_payment(
