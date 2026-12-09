@@ -10,6 +10,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import UUID
 
+import jwt as pyjwt
 import psycopg
 
 from clinic_management.application.contracts.access import AuthenticatedSession
@@ -22,7 +23,12 @@ from clinic_management.domain.shared.errors import (
     AuthenticationError,
     DependencyUnavailableError,
 )
-from clinic_management.infrastructure.identity.jwt import verify_hs256_jwt
+from clinic_management.infrastructure.identity.jwt import (
+    JwksClient,
+    JwtClaims,
+    verify_es256_jwks_jwt,
+    verify_hs256_jwt,
+)
 from clinic_management.infrastructure.persistence.postgres import Database
 
 
@@ -108,12 +114,18 @@ class SupabaseIdentityProvider(IdentityProvider):
         settings: ServerSettings,
         default_clinic_id: UUID | None = None,
         auth_client: SupabaseAuthClientProtocol | None = None,
+        jwks_client: JwksClient | None = None,
+        algorithms: tuple[str, ...] = ("ES256", "HS256"),
     ) -> None:
         """Initialize the provider with the runtime database and token settings."""
         self.db = db
         self.settings = settings
         self.default_clinic_id = default_clinic_id
         self.auth_client = auth_client
+        self.algorithms = algorithms
+        self.jwks_client = jwks_client or JwksClient(
+            jwks_url=f"{settings.token_issuer.rstrip('/')}/.well-known/jwks.json"
+        )
         self._revoked_sessions: dict[UUID, datetime] = {}
 
     def authenticate(
@@ -142,6 +154,33 @@ class SupabaseIdentityProvider(IdentityProvider):
             expires_at=tokens.expires_at,
         )
 
+    def _verify_token(self, access_token: str, *, at: datetime) -> JwtClaims:
+        """Verify the token using an explicitly allowed algorithm."""
+        try:
+            header = pyjwt.get_unverified_header(access_token)
+        except pyjwt.InvalidTokenError as exc:
+            raise AuthenticationError(
+                code="UNAUTHENTICATED", message_key="auth.token.invalid"
+            ) from exc
+        alg = header.get("alg")
+        if alg == "ES256" and "ES256" in self.algorithms:
+            return verify_es256_jwks_jwt(
+                access_token,
+                jwks_client=self.jwks_client,
+                issuer=self.settings.token_issuer,
+                audience=self.settings.token_audience,
+                at=at,
+            )
+        if alg == "HS256" and "HS256" in self.algorithms:
+            return verify_hs256_jwt(
+                access_token,
+                signing_key=self.settings.signing_key,
+                issuer=self.settings.token_issuer,
+                audience=self.settings.token_audience,
+                at=at,
+            )
+        raise AuthenticationError(code="UNAUTHENTICATED", message_key="auth.token.invalid")
+
     def resolve_principal(
         self,
         access_token: str,
@@ -151,13 +190,7 @@ class SupabaseIdentityProvider(IdentityProvider):
     ) -> Principal:
         """Verify the token, account, active clinic membership, and roles."""
         require_utc(at)
-        claims = verify_hs256_jwt(
-            access_token,
-            signing_key=self.settings.signing_key,
-            issuer=self.settings.token_issuer,
-            audience=self.settings.token_audience,
-            at=at,
-        )
+        claims = self._verify_token(access_token, at=at)
         if claims.session_id is not None and claims.session_id in self._revoked_sessions:
             raise AuthenticationError(code="UNAUTHENTICATED", message_key="auth.session.revoked")
 
