@@ -22,7 +22,7 @@ Start from the verified Sprint 1 freeze on `main`. Publish shared contracts firs
 
 Foundation also coordinates [bounded adapter retries #2](https://github.com/mohamedeghboudj/clinic-management-system/issues/2) in Sprint 2 and non-sensitive [desktop preferences #3](https://github.com/mohamedeghboudj/clinic-management-system/issues/3) in Sprint 3. Test deadline exhaustion and lost acknowledgments during the connected visit. Verify preferences during clean installation.
 
-Proposed checkpoints are contracts at kickoff, remote smoke test, connected visit, two-client fault tests, then review on 3 December. Confirm remote development resources and backend hosting at kickoff. The planning baseline is Supabase Auth and hosted PostgreSQL behind the Python API. Keep database credentials on the server and restrict test environments to synthetic patients.
+Proposed checkpoints are contracts at kickoff, remote smoke test, connected visit, two-client fault tests, then review on 3 December. The shared Render API connects to Supabase Auth and private PostgreSQL in Paris. See the [hosted integration runbook](runbooks/connected-platform.md) for development configuration and acceptance. Keep database credentials on the server and restrict test environments to synthetic patients.
 
 ## Tracking and review
 

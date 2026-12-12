@@ -2,6 +2,8 @@
 
 Before deploying the API, record the development project reference, backend host, region, roles and verified backup capability in the environment inventory. Use the provider dashboard or secret manager for credentials.
 
+[Connected platform deployment and recovery](runbooks/connected-platform.md) covers the live schema, scoped server logins, HTTPS startup and desktop reconnection.
+
 ## Development startup
 
 Use the fresh Python 3.14 Conda environment and README commands. Unit tests and
