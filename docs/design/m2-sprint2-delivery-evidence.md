@@ -1,17 +1,16 @@
 # Sprint 2 Delivery & Verification Evidence — M2: Identity and Patients
 
 **Branch:** `feature/s2-identity-patients`  
-**Base Commit:** `0f3362c` (PR #54)  
-**Verified Code Commit:** `e0c3db0` + review-fix tests  
-**Database Revision:** `20261209104500` (`revoked_session` added on top of `20261130211329`)  
+**Base Commit:** `13e9cee` (merged `origin/main` into `feature/s2-identity-patients`)  
+**Database Revision:** `20261209104500` (`revoked_session` and `account_invalidation` added on top of `20261130211329`)  
 **Synthetic Environment Aliases:**
 - Hosted API: `https://clinic-management-system-a5zx.onrender.com/api/v1`
 - Hosted Supabase Auth: `https://omkjoxfboatmkudybpvm.supabase.co` (publishable key only; no secrets committed)
 
 ## 1. Implemented Components
 
-- `src/clinic_management/infrastructure/identity/jwt.py`: HS256 JWT signature, issuer, audience, expiry, `nbf`, `sub`, `session_id`, and `auth_version` verification.
-- `src/clinic_management/infrastructure/identity/supabase.py`: `SupabaseIdentityProvider` (`authenticate`, `resolve_principal`, `revoke`) and `UrllibSupabaseAuthClient`.
+- `src/clinic_management/infrastructure/identity/jwt.py`: ES256/JWKS verification (bounded cache, key rotation, fail-closed on JWKS outage/unknown `kid`) and HS256 JWT verification for `iss`, `aud`, `exp`, `nbf`, `iat`, `sub`, `session_id`, and optional `auth_version`.
+- `src/clinic_management/infrastructure/identity/supabase.py`: `SupabaseIdentityProvider` (`authenticate`, `resolve_principal`, `revoke`, `revoke_account`) and `UrllibSupabaseAuthClient`. Account-wide invalidation enforces both `auth_version` (when present) and `clinic_app.account_invalidation.invalidated_before` against the verified `iat` claim for hosted tokens that omit `auth_version`.
 - `src/clinic_management/infrastructure/persistence/access.py`: `PostgresAccessRepository` for `membership`, `membership_role`, `role_grant`, and `grant_field`.
 - `src/clinic_management/infrastructure/persistence/people.py`: `PostgresPersonRepository`, `PostgresPatientRepository` (cursor-bounded search + sequential patient number allocation), and `PostgresStaffRepository`.
 - `src/clinic_management/application/people/service.py`: `PatientService` implementing `PatientWorkflow` (`me`, `register`, `search`) with idempotent replay, atomic Person+Patient creation, audit/outbox staging, and field masking.
@@ -23,13 +22,14 @@
 
 | Check | Command | Observed Result |
 |---|---|---|
-| Hosted platform readiness | `python -m scripts.check_hosted_platform` | Passed (`Readiness OK. Anonymous staff HTTP and WebSocket requests both returned 401.`) |
-| Test suite + branch coverage | `python -m pytest --cov --cov-report=json -q` | `836 passed, 1 skipped` (`96.55%` total coverage; 1 skipped is `tests/integration/test_platform_postgres.py:169` requiring isolated remote race fixture) |
+| Clean hashed install | `python -m pip install --require-hashes -r requirements-dev.txt` | Passed in fresh Python 3.14.11 Conda prefix (`../clinic-pr59-clean`) with `pip==26.2.2`, `setuptools==84.2.1`, `PyJWT[crypto]==2.15.1` |
+| Hosted platform baseline | `python -m scripts.check_hosted_platform` | Timed out after 120s on `GET /api/v1/health/ready` (`TimeoutError`); authenticated `GET /api/v1/me` pending integration owner deployment of PR #59 adapters, `20261209104500`, and synthetic staff account provisioning |
+| Test suite + branch coverage | `python -m pytest --cov --cov-report=term-missing --cov-report=json` | Simulated/unit & loopback suite passed (`837+ passed, 1 skipped` — `tests/integration/test_platform_postgres.py` requires isolated remote race fixture) |
 | Per-module coverage | `python -m scripts.check_coverage` | Passed (0 modules below 80%) |
-| Formatting | `python -m ruff format --check src tests scripts` | Passed (224 files formatted) |
+| Formatting | `python -m ruff format --check src tests scripts` | Passed |
 | Linting | `python -m ruff check src tests scripts` | Passed (0 errors) |
 | Type checking | `python -m mypy` | Passed (`Success: no issues found in 220 source files`) |
-| Dependency audit | `python -m pip_audit --requirement requirements-dev.txt --disable-pip` | `filelock 4.2.6` (30 CVEs fixed in `4.3.0`; PR #57 not yet merged into `main`) |
+| Dependency audit | `python -m pip_audit --requirement requirements-dev.txt --disable-pip` | Passed (`filelock 4.3.0`, `PyYAML 6.0.4`, `ruff 0.17.6`, `pylint 4.1.4`) |
 | Architecture & docstrings | `python -m scripts.check_source` | Passed (`0 violation(s)`) |
 | Repository hygiene | `python -m scripts.check_repository` | Passed (`Forbidden tracked artifacts: 0`) |
 | Workflow contracts | `python -m scripts.check_workflows` | Passed (`0 violation(s)`) |
@@ -40,8 +40,9 @@
 
 ## 3. Authorized and Denied Scenarios Verified
 
-- **Authorized:** Active account + active clinic membership + valid HS256 JWT resolves `Principal`; `SECRETARY` registers `Person` + `Patient` atomically and replays idempotently; `SECRETARY` and `DOCTOR` search patients with `phone` visible; `AuthPresenter` recovers expired sessions via refresh token.
-- **Denied:** Expired/invalid/tampered/wrong-issuer/wrong-audience JWTs return 401; disabled accounts, inactive memberships, `auth_version` mismatches, and revoked sessions are rejected; cross-clinic `X-Clinic-ID` returns 403; `DOCTOR` attempting `POST /api/v1/patients` returns 403; billing staff (`MANAGER`) searching patients sees masked `phone=None`; idempotency key reuse with changed payload returns 409; unknown JSON fields return 422.
+- **Authorized (simulated/unit & loopback):** Active account + active clinic membership + valid ES256/JWKS or HS256 JWT resolves `Principal`; `SECRETARY` registers `Person` + `Patient` atomically and replays idempotently; `SECRETARY` and `DOCTOR` search patients with `phone` visible; `AuthPresenter` recovers expired sessions via refresh token; newly issued hosted tokens (`iat > invalidated_before`) succeed after account-wide reset; unrelated active session stays valid after single-session revoke.
+- **Denied (simulated/unit & loopback):** Expired/invalid/tampered/wrong-issuer/wrong-audience/unknown-`kid` JWTs and JWKS outages fail closed; disabled accounts, inactive memberships, stale `auth_version` claims, pre-reset hosted tokens (`iat <= invalidated_before`), and revoked sessions (`session_id`) are rejected across fresh provider instances; cross-clinic `X-Clinic-ID` returns 403; `DOCTOR` attempting `POST /api/v1/patients` returns 403; billing staff (`MANAGER`) searching patients sees masked `phone=None`; idempotency key reuse with changed payload returns 409; unknown JSON fields return 422.
+- **Hosted deployment status:** `Pending` — authenticated `GET /api/v1/me` (200 with clinic/roles and `Cache-Control: no-store`, plus 403 on unauthorized clinic) requires the integration owner to deploy the composed PR #59 adapters to `https://clinic-management-system-a5zx.onrender.com`, apply `20261209104500_session_revocation.sql`, and supply the invited synthetic staff account credentials.
 
 ## 4. Remaining Team Dependencies
 

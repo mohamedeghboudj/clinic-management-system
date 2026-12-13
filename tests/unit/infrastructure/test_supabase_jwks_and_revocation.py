@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 import jwt as pyjwt
@@ -168,3 +168,77 @@ def test_cross_instance_durable_revocation_and_account_invalidation() -> None:
     assert provider_b.resolve_principal(tok2, clinic_id=CLINIC_A_ID, at=FIXED_NOW).account_id == (
         DOCTOR_ACCOUNT_ID
     )
+
+
+def test_account_wide_invalidation_without_auth_version_claim() -> None:
+    """Reject pre-reset hosted tokens without auth_version and accept newly issued tokens."""
+    priv = ec.generate_private_key(ec.SECP256R1())
+    jwk = json.loads(pyjwt.algorithms.ECAlgorithm.to_jwk(priv.public_key()))
+    jwk["kid"] = "key-1"
+    jwks_client = JwksClient(
+        jwks_url=f"{TEST_ISSUER}/.well-known/jwks.json",
+        fetcher=lambda _url: {"keys": [jwk]},
+    )
+    shared_invalidations: dict[UUID, datetime] = {}
+    account_row: dict[str, object] = {"id": DOCTOR_ACCOUNT_ID, "enabled": True, "auth_version": 2}
+    membership_row: dict[str, object] = {
+        "id": DOCTOR_MEMBERSHIP_ID,
+        "staff_id": DOCTOR_STAFF_ID,
+        "patient_id": None,
+        "active": True,
+    }
+    db_a = _mock_db(
+        account=account_row,
+        membership=membership_row,
+        roles=[{"role": "DOCTOR"}],
+        account_invalidations=shared_invalidations,
+    )
+    db_b = _mock_db(
+        account=account_row,
+        membership=membership_row,
+        roles=[{"role": "DOCTOR"}],
+        account_invalidations=shared_invalidations,
+    )
+
+    old_claims = {
+        "sub": str(DOCTOR_ACCOUNT_ID),
+        "iss": TEST_ISSUER,
+        "aud": TEST_AUDIENCE,
+        "iat": int(FIXED_NOW.timestamp()),
+        "exp": int((FIXED_NOW + timedelta(hours=1)).timestamp()),
+    }
+    old_token = pyjwt.encode(old_claims, priv, algorithm="ES256", headers={"kid": "key-1"})
+    provider_a = SupabaseIdentityProvider(db=db_a, settings=_settings(), jwks_client=jwks_client)
+    pre_reset = provider_a.resolve_principal(old_token, clinic_id=CLINIC_A_ID, at=FIXED_NOW)
+    assert pre_reset.account_id == DOCTOR_ACCOUNT_ID
+
+    reset_at = FIXED_NOW + timedelta(minutes=5)
+    provider_a.revoke_account(DOCTOR_ACCOUNT_ID, at=reset_at)
+
+    provider_b = SupabaseIdentityProvider(db=db_b, settings=_settings(), jwks_client=jwks_client)
+    with pytest.raises(AuthenticationError):
+        provider_b.resolve_principal(old_token, clinic_id=CLINIC_A_ID, at=reset_at)
+
+    fresh_claims = {
+        **old_claims,
+        "iat": int((reset_at + timedelta(seconds=1)).timestamp()),
+        "exp": int((reset_at + timedelta(hours=1)).timestamp()),
+    }
+    fresh_token = pyjwt.encode(fresh_claims, priv, algorithm="ES256", headers={"kid": "key-1"})
+    assert (
+        provider_b.resolve_principal(
+            fresh_token, clinic_id=CLINIC_A_ID, at=reset_at + timedelta(seconds=1)
+        ).account_id
+        == DOCTOR_ACCOUNT_ID
+    )
+
+    stale_version_token = mint_hs256_jwt(
+        sub=DOCTOR_ACCOUNT_ID,
+        issued_at=reset_at + timedelta(seconds=2),
+        expires_at=reset_at + timedelta(hours=1),
+        auth_version=1,
+    )
+    with pytest.raises(AuthenticationError):
+        provider_b.resolve_principal(
+            stale_version_token, clinic_id=CLINIC_A_ID, at=reset_at + timedelta(seconds=2)
+        )

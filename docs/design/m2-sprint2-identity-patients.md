@@ -15,9 +15,9 @@ M2 does not recreate or alter M1's `Database`, `PostgresTransactions`, `Platform
 
 - **Desktop authentication:** Staff sign-in, token refresh, and sign-out use Supabase Auth (`/auth/v1/token`, `/auth/v1/logout`) with the public `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY`.
 - **Backend token verification:** `SupabaseIdentityProvider` implements `IdentityProvider` (`authenticate`, `resolve_principal`, `revoke`) and `Resolver` (`resolve_principal`).
-  - `resolve_principal(access_token, *, clinic_id, at)` verifies the JWT signature (HS256 using `signing_key`), `iss` (`TOKEN_ISSUER`), `aud` (`TOKEN_AUDIENCE`), `exp` (not expired at `at`), `nbf` (if present), and `sub` (UUID account ID).
-  - After cryptographic verification, the backend queries `clinic_app.account`, `clinic_app.membership`, and `clinic_app.membership_role` inside a clinic-scoped database session (`db.session(clinic_id)`).
-  - It rejects disabled accounts (`enabled = false`), missing or inactive memberships (`active = false`), revoked sessions (tracked by session ID or `auth_version` mismatch when `auth_version` claim is present), and cross-clinic requests.
+  - `resolve_principal(access_token, *, clinic_id, at)` verifies the JWT signature (ES256 via JWKS or HS256 using `signing_key`), `iss` (`TOKEN_ISSUER`), `aud` (`TOKEN_AUDIENCE`), `exp` (not expired at `at`), `nbf` (if present), `iat` (when present), and `sub` (UUID account ID).
+  - After cryptographic verification, the backend queries `clinic_app.revoked_session`, `clinic_app.account`, `clinic_app.account_invalidation`, `clinic_app.membership`, and `clinic_app.membership_role` inside a clinic-scoped database session (`db.session(clinic_id)`).
+  - It rejects disabled accounts (`enabled = false`), missing or inactive memberships (`active = false`), revoked sessions (tracked by `session_id` in `clinic_app.revoked_session`), account-wide invalidations (`clinic_app.account_invalidation.invalidated_before` compared against the verified JWT `iat` claim for standard hosted tokens that omit `auth_version`, plus `auth_version` mismatch when `auth_version` is present), and cross-clinic requests.
   - Client-supplied roles, permissions, or principals are never trusted.
 
 ## 3. Memberships, Roles, and Permission Grants

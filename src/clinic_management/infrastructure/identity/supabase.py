@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Protocol
+from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import UUID
@@ -180,6 +180,32 @@ class SupabaseIdentityProvider(IdentityProvider):
             )
         raise AuthenticationError(code="UNAUTHENTICATED", message_key="auth.token.invalid")
 
+    @staticmethod
+    def _ensure_session_active(
+        conn: psycopg.Connection[Any],
+        claims: JwtClaims,
+        account: dict[str, Any],
+    ) -> None:
+        """Reject revoked sessions, stale auth_version claims, and account-wide resets."""
+        if claims.auth_version is not None and claims.auth_version != int(account["auth_version"]):
+            raise AuthenticationError(
+                code="UNAUTHENTICATED", message_key="auth.session.invalidated"
+            )
+        invalidation = conn.execute(
+            "SELECT invalidated_before FROM clinic_app.account_invalidation WHERE account_id = %s",
+            (claims.sub,),
+        ).fetchone()
+        if invalidation is not None:
+            invalidated_before = invalidation["invalidated_before"]
+            if (
+                not isinstance(invalidated_before, datetime)
+                or claims.iat is None
+                or claims.iat <= invalidated_before
+            ):
+                raise AuthenticationError(
+                    code="UNAUTHENTICATED", message_key="auth.session.invalidated"
+                )
+
     def resolve_principal(
         self,
         access_token: str,
@@ -210,12 +236,7 @@ class SupabaseIdentityProvider(IdentityProvider):
                     raise AuthenticationError(
                         code="UNAUTHENTICATED", message_key="auth.account.disabled"
                     )
-                if claims.auth_version is not None and claims.auth_version != int(
-                    account["auth_version"]
-                ):
-                    raise AuthenticationError(
-                        code="UNAUTHENTICATED", message_key="auth.session.invalidated"
-                    )
+                self._ensure_session_active(conn, claims, account)
 
                 membership = conn.execute(
                     "SELECT id, staff_id, patient_id, active FROM clinic_app.membership "
@@ -263,6 +284,26 @@ class SupabaseIdentityProvider(IdentityProvider):
             raise AuthenticationError(
                 code="UNAUTHENTICATED", message_key="session.already_revoked"
             ) from exc
+        except psycopg.OperationalError as exc:
+            raise DependencyUnavailableError(
+                code="DEPENDENCY_UNAVAILABLE", message_key="db.unavailable"
+            ) from exc
+
+    def revoke_account(self, account_id: UUID, *, at: datetime) -> None:
+        """Invalidate all tokens for an account issued at or before ``at``."""
+        require_utc(at)
+        try:
+            with self.db.session() as conn:
+                conn.execute(
+                    "INSERT INTO clinic_app.account_invalidation (account_id, invalidated_before) "
+                    "VALUES (%s, %s) "
+                    "ON CONFLICT (account_id) DO UPDATE "
+                    "SET invalidated_before = GREATEST("
+                    "clinic_app.account_invalidation.invalidated_before, "
+                    "EXCLUDED.invalidated_before)",
+                    (account_id, at),
+                )
+                conn.commit()
         except psycopg.OperationalError as exc:
             raise DependencyUnavailableError(
                 code="DEPENDENCY_UNAVAILABLE", message_key="db.unavailable"

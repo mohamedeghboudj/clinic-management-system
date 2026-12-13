@@ -34,6 +34,7 @@ class JwtClaims:
     iss: str
     aud: str
     exp: datetime
+    iat: datetime | None = None
     session_id: UUID | None = None
     auth_version: int | None = None
 
@@ -183,12 +184,15 @@ def _validate_claims(
         raise AuthenticationError(code="UNAUTHENTICATED", message_key="auth.token.expired")
     if "nbf" in payload and at < _parse_timestamp(payload["nbf"]):
         raise AuthenticationError(code="UNAUTHENTICATED", message_key="auth.token.invalid")
+    raw_iat = payload.get("iat")
+    iat = None if raw_iat is None else _parse_timestamp(raw_iat)
     raw_session = payload.get("session_id")
     return JwtClaims(
         sub=_parse_uuid_claim(payload.get("sub")),
         iss=issuer,
         aud=audience,
         exp=exp,
+        iat=iat,
         session_id=None if raw_session is None else _parse_uuid_claim(raw_session),
         auth_version=_parse_optional_auth_version(payload),
     )

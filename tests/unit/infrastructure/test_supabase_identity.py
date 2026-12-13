@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from io import BytesIO
 from unittest.mock import MagicMock, patch
 from uuid import UUID, uuid4
@@ -51,15 +51,53 @@ def _settings() -> ServerSettings:
     )
 
 
+def _handle_revocation_sql(
+    sql: str,
+    params: tuple[object, ...] | None,
+    revoked: set[UUID],
+    invalidations: dict[UUID, datetime],
+) -> MagicMock | None:
+    """Handle revoked_session and account_invalidation queries for mocked connections."""
+    if not params:
+        return None
+    if "INSERT INTO clinic_app.revoked_session" in sql:
+        sid = params[0]
+        assert isinstance(sid, UUID)
+        if sid in revoked:
+            raise psycopg.errors.UniqueViolation()
+        revoked.add(sid)
+        return MagicMock()
+    if "FROM clinic_app.revoked_session" in sql:
+        cur = MagicMock()
+        cur.fetchone.return_value = {"1": 1} if params[0] in revoked else None
+        return cur
+    if "INSERT INTO clinic_app.account_invalidation" in sql:
+        aid, ts = params[0], params[1]
+        assert isinstance(aid, UUID) and isinstance(ts, datetime)
+        prev = invalidations.get(aid)
+        invalidations[aid] = ts if prev is None or ts > prev else prev
+        return MagicMock()
+    if "FROM clinic_app.account_invalidation" in sql:
+        aid = params[0]
+        assert isinstance(aid, UUID)
+        cur = MagicMock()
+        ts = invalidations.get(aid)
+        cur.fetchone.return_value = None if ts is None else {"invalidated_before": ts}
+        return cur
+    return None
+
+
 def _mock_db(
     *,
     account: dict[str, object] | None,
     membership: dict[str, object] | None,
     roles: list[dict[str, object]],
     revoked_sessions: set[UUID] | None = None,
+    account_invalidations: dict[UUID, datetime] | None = None,
 ) -> Database:
     """Build a Database wrapper backed by a mocked psycopg connection."""
     revoked = revoked_sessions if revoked_sessions is not None else set()
+    invalidations = account_invalidations if account_invalidations is not None else {}
 
     def connect() -> MagicMock:
         """Create a fresh mocked connection sharing durable revocation state."""
@@ -73,17 +111,9 @@ def _mock_db(
 
         def execute(sql: str, params: tuple[object, ...] | None = None) -> MagicMock:
             """Route SQL queries to deterministic synthetic rows."""
-            if "INSERT INTO clinic_app.revoked_session" in sql and params:
-                sid = params[0]
-                assert isinstance(sid, UUID)
-                if sid in revoked:
-                    raise psycopg.errors.UniqueViolation()
-                revoked.add(sid)
-                return MagicMock()
-            if "FROM clinic_app.revoked_session" in sql and params:
-                cur = MagicMock()
-                cur.fetchone.return_value = {"1": 1} if params[0] in revoked else None
-                return cur
+            revocation_res = _handle_revocation_sql(sql, params, revoked, invalidations)
+            if revocation_res is not None:
+                return revocation_res
             if "FROM clinic_app.account" in sql:
                 return cursor_account
             if "FROM clinic_app.membership_role" in sql:
