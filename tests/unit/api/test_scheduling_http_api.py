@@ -17,8 +17,8 @@ from tests.unit.application.test_booking_workflow import _seed_environment
 
 
 @dataclass
-class _FakeRequest(HttpRequest):
-    """In-memory HTTP request matching ``HttpRequest`` protocol."""
+class _FakeRequest:
+    """In-memory HTTP request satisfying ``HttpRequest`` structurally."""
 
     headers: dict[str, str] = field(default_factory=dict)
     match_info: dict[str, str] = field(default_factory=dict)
@@ -102,7 +102,10 @@ class TestSchedulingHTTP:
         def _wrap(
             handler: Callable[[HttpRequest, Principal, UUID], Awaitable[dict[str, object]]],
         ) -> Callable[[object], Awaitable[object]]:
+            """Wrap handler for route registration test."""
+
             async def _inner(_req: object) -> object:
+                """Return wrapped handler."""
                 return handler
 
             return _inner

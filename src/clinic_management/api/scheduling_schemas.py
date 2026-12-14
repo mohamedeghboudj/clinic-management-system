@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from datetime import date, datetime
-from typing import Literal, TypeVar
+from typing import Literal
 from uuid import UUID
 
 from clinic_management.application.contracts.paging import Page, PageRequest
@@ -17,8 +17,6 @@ from clinic_management.application.contracts.visit import (
 from clinic_management.domain.access.principal import Principal
 from clinic_management.domain.shared.errors import ValidationError
 from clinic_management.domain.shared.time_slot import TimeSlot
-
-T = TypeVar("T")
 
 
 def parse_uuid(raw: object, *, field: str) -> UUID:
@@ -270,7 +268,7 @@ def encode_booking_resource(resource: BookingResource) -> dict[str, object]:
     return {"id": str(resource.id), "label": resource.label}
 
 
-def encode_page(page: Page[T], encoder: Callable[[T], dict[str, object]]) -> dict[str, object]:
+def encode_page[T](page: Page[T], encoder: Callable[[T], dict[str, object]]) -> dict[str, object]:
     """Serialize a bounded ``Page[T]`` to ``{"items": [...], "next_cursor": ...}``."""
     return {
         "items": [encoder(item) for item in page.items],

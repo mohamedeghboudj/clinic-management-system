@@ -83,6 +83,7 @@ class TestSchedulingDesktop:
         dispatched: list[str] = []
 
         def _dispatch_ui(fn: object) -> None:
+            """Record UI-thread dispatch and invoke callback."""
             dispatched.append("ui")
             fn()  # type: ignore[operator]
 
