@@ -154,3 +154,131 @@ class TestSchedulingHTTP:
                     principal,
                 )
             )
+
+    def test_cancel_success_and_wire_schema_validation_branches(self) -> None:
+        """Cancel succeeds over HTTP and malformed JSON/headers/query raise ValidationError."""
+        _store, service, _pub, principal, _cid, pid, did, rid = _seed_environment()
+        http = SchedulingHTTP(workflow=service)
+
+        book_req = _FakeRequest(
+            headers={"Idempotency-Key": str(UUID(int=2001))},
+            body_text=json.dumps(
+                {
+                    "patient_id": str(pid),
+                    "doctor_id": str(did),
+                    "room_id": str(rid),
+                    "slot": {
+                        "start": "2026-11-09T09:00:00+00:00",
+                        "end": "2026-11-09T09:30:00+00:00",
+                    },
+                }
+            ),
+        )
+        appt_id = str(_run(http.book(book_req, principal))["resource_id"])
+        cancelled = _run(
+            http.cancel(
+                _FakeRequest(
+                    headers={"Idempotency-Key": str(UUID(int=2002)), "If-Match": '"0"'},
+                    match_info={"appointment_id": appt_id},
+                    body_text=json.dumps({"reason": "Patient unavailable"}),
+                ),
+                principal,
+            )
+        )
+        assert cancelled["resource_version"] == 1
+
+        # Invalid JSON body, invalid Idempotency-Key UUID, non-str/bad UUID
+        for bad_req in (
+            _FakeRequest(headers={"Idempotency-Key": str(uuid4())}, body_text="not-json"),
+            _FakeRequest(headers={"Idempotency-Key": "not-a-uuid"}, body_text="{}"),
+            _FakeRequest(
+                headers={"Idempotency-Key": str(uuid4())},
+                body_text=json.dumps(
+                    {
+                        "patient_id": 123,
+                        "doctor_id": str(did),
+                        "room_id": str(rid),
+                        "slot": {
+                            "start": "2026-11-09T09:00:00+00:00",
+                            "end": "2026-11-09T09:30:00+00:00",
+                        },
+                    }
+                ),
+            ),
+            _FakeRequest(
+                headers={"Idempotency-Key": str(uuid4())},
+                body_text=json.dumps(
+                    {
+                        "patient_id": "bad-uuid",
+                        "doctor_id": str(did),
+                        "room_id": str(rid),
+                        "slot": {
+                            "start": "2026-11-09T09:00:00+00:00",
+                            "end": "2026-11-09T09:30:00+00:00",
+                        },
+                    }
+                ),
+            ),
+            _FakeRequest(
+                headers={"Idempotency-Key": str(uuid4())},
+                body_text=json.dumps(
+                    {
+                        "patient_id": str(pid),
+                        "doctor_id": str(did),
+                        "room_id": str(rid),
+                        "slot": "not-a-dict",
+                    }
+                ),
+            ),
+            _FakeRequest(
+                headers={"Idempotency-Key": str(uuid4())},
+                body_text=json.dumps(
+                    {
+                        "patient_id": str(pid),
+                        "doctor_id": str(did),
+                        "room_id": str(rid),
+                        "slot": {"start": 1, "end": 2},
+                    }
+                ),
+            ),
+            _FakeRequest(
+                headers={"Idempotency-Key": str(uuid4())},
+                body_text=json.dumps(
+                    {
+                        "patient_id": str(pid),
+                        "doctor_id": str(did),
+                        "room_id": str(rid),
+                        "slot": {"start": "bad-iso", "end": "bad-iso"},
+                    }
+                ),
+            ),
+        ):
+            with pytest.raises(ValidationError):
+                _run(http.book(bad_req, principal))
+
+        with pytest.raises(ValidationError):
+            _run(
+                http.cancel(
+                    _FakeRequest(
+                        headers={"Idempotency-Key": str(uuid4()), "If-Match": '"0"'},
+                        match_info={"appointment_id": appt_id},
+                        body_text=json.dumps({"reason": "   "}),
+                    ),
+                    principal,
+                )
+            )
+        with pytest.raises(ValidationError):
+            _run(
+                http.schedule(
+                    _FakeRequest(query={"doctor_id": str(did), "day": "bad-day"}), principal
+                )
+            )
+        with pytest.raises(ValidationError):
+            _run(
+                http.schedule(
+                    _FakeRequest(query={"doctor_id": str(did), "day": "2026-11-09", "limit": "x"}),
+                    principal,
+                )
+            )
+        with pytest.raises(ValidationError):
+            _run(http.resources(_FakeRequest(query={"kind": "bed"}), principal))

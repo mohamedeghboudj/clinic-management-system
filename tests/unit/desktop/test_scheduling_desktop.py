@@ -135,3 +135,63 @@ class TestSchedulingDesktop:
         )
         asyncio.run(presenter.handle_change_hint(hint))
         assert len(transport.requests) == before_count + 1
+
+    def test_presenter_reschedule_cancel_complete_and_error(self) -> None:
+        """Presenter handles complete, reschedule, cancel, irrelevant hints and errors."""
+        _store, service, _pub, principal, _cid, pid, did, rid = _seed_environment()
+        http = SchedulingHTTP(workflow=service)
+        transport = _LoopbackTransport(http, principal)
+        client = SchedulingClient(transport=transport)
+        view = ScheduleView()
+        presenter = SchedulePresenter(client, on_state=view.render)
+        asyncio.run(presenter.load_initial(day=date(2026, 11, 9)))
+
+        s1 = TimeSlot(
+            start=datetime(2026, 11, 9, 9, 0, tzinfo=UTC),
+            end=datetime(2026, 11, 9, 9, 30, tzinfo=UTC),
+        )
+        booked1 = asyncio.run(presenter.book(patient_id=pid, doctor_id=did, room_id=rid, slot=s1))
+        appt1_id = booked1.appointments[0].appointment_id
+        asyncio.run(presenter.check_in(appointment_id=appt1_id, expected_version=0))
+        completed = asyncio.run(presenter.complete(appointment_id=appt1_id, expected_version=1))
+        assert completed.appointments[0].version == 2
+
+        before_count = len(transport.requests)
+        asyncio.run(
+            presenter.handle_change_hint(
+                ChangeHint(
+                    event_id=uuid4(),
+                    event_type="INVOICE_ISSUED",
+                    entity_id=appt1_id,
+                    entity_version=1,
+                )
+            )
+        )
+        assert len(transport.requests) == before_count
+
+        s2 = TimeSlot(
+            start=datetime(2026, 11, 9, 11, 0, tzinfo=UTC),
+            end=datetime(2026, 11, 9, 11, 30, tzinfo=UTC),
+        )
+        s3 = TimeSlot(
+            start=datetime(2026, 11, 9, 12, 0, tzinfo=UTC),
+            end=datetime(2026, 11, 9, 12, 30, tzinfo=UTC),
+        )
+        booked2 = asyncio.run(presenter.book(patient_id=pid, doctor_id=did, room_id=rid, slot=s2))
+        appt2_id = booked2.appointments[-1].appointment_id
+        resched = asyncio.run(
+            presenter.reschedule(appointment_id=appt2_id, slot=s3, expected_version=0)
+        )
+        assert resched.error_code is None
+        cancelled = asyncio.run(
+            presenter.cancel(appointment_id=appt2_id, reason="Done", expected_version=1)
+        )
+        assert cancelled.error_code is None
+
+        err_state = asyncio.run(presenter.check_in(appointment_id=appt2_id, expected_version=2))
+        assert err_state.error_code == "INVALID_TRANSITION"
+
+        empty_view = ScheduleView()
+        assert empty_view.summary_lines() == ()
+        empty_presenter = SchedulePresenter(client, on_state=empty_view.render)
+        assert asyncio.run(empty_presenter.refresh_schedule()) == empty_presenter.state

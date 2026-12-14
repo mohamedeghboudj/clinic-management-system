@@ -347,3 +347,83 @@ class TestBookingWorkflow:
             service.complete(
                 _ctx(principal, 54), appointment_id=booked.resource_id, expected_version=0
             )
+
+    def test_missing_or_inactive_clinic_doctor_patient_and_reader_branches(self) -> None:
+        """Missing/inactive clinic, doctor, patient, negative version, and readerless resources."""
+        store, service, _pub, principal, cid, pid, did, rid = _seed_environment()
+        slot = TimeSlot(
+            start=datetime(2026, 11, 9, 9, 0, tzinfo=UTC),
+            end=datetime(2026, 11, 9, 9, 30, tzinfo=UTC),
+        )
+        # Negative expected_version
+        with pytest.raises(ValidationError):
+            service.check_in(_ctx(principal, 60), appointment_id=uuid4(), expected_version=-1)
+
+        # Invalid resource kind
+        with pytest.raises(ValidationError):
+            service.resources(principal, kind="bed", page=PageRequest())  # type: ignore[arg-type]
+
+        # Service without resources_reader returns empty doctor list
+        no_reader_service = BookingService(
+            lambda *, clinic_id: MemorySchedulingTransaction(store, clinic_id=clinic_id),
+            FrozenClock(current=datetime(2026, 11, 9, 8, 30, tzinfo=UTC)),
+            SequenceIdGenerator([UUID(int=900 + i) for i in range(10)]),
+        )
+        assert no_reader_service.resources(principal, kind="doctor", page=PageRequest()).items == ()
+
+        # Reschedule idempotent replay
+        booked = service.book(
+            _ctx(principal, 61), patient_id=pid, doctor_id=did, room_id=rid, slot=slot
+        )
+        new_slot = TimeSlot(
+            start=datetime(2026, 11, 9, 11, 0, tzinfo=UTC),
+            end=datetime(2026, 11, 9, 11, 30, tzinfo=UTC),
+        )
+        r_ctx = _ctx(principal, 62)
+        first_resched = service.reschedule(
+            r_ctx, appointment_id=booked.resource_id, slot=new_slot, expected_version=0
+        )
+        assert (
+            service.reschedule(
+                r_ctx, appointment_id=booked.resource_id, slot=new_slot, expected_version=0
+            )
+            == first_resched
+        )
+
+        # Archived patient, missing patient, inactive doctor, missing doctor, missing room
+        pat = store.read_collection("patients")[pid]
+        assert isinstance(pat, Patient)
+        pat.archive(at=datetime(2026, 11, 9, 8, 0, tzinfo=UTC))
+        store.replace_collection("patients", {pid: pat})
+        with pytest.raises(ValidationError):
+            service.book(_ctx(principal, 63), patient_id=pid, doctor_id=did, room_id=rid, slot=slot)
+        with pytest.raises(NotFoundError):
+            service.book(
+                _ctx(principal, 64), patient_id=uuid4(), doctor_id=did, room_id=rid, slot=slot
+            )
+
+        doc = store.read_collection("doctors")[did]
+        assert isinstance(doc, DoctorProfile)
+        doc.deactivate()
+        store.replace_collection("doctors", {did: doc})
+        with pytest.raises(ValidationError):
+            service.book(_ctx(principal, 65), patient_id=pid, doctor_id=did, room_id=rid, slot=slot)
+        with pytest.raises(NotFoundError):
+            service.book(
+                _ctx(principal, 66), patient_id=pid, doctor_id=uuid4(), room_id=rid, slot=slot
+            )
+        with pytest.raises(NotFoundError):
+            service.book(
+                _ctx(principal, 67), patient_id=pid, doctor_id=did, room_id=uuid4(), slot=slot
+            )
+
+        # Inactive clinic and missing clinic
+        clinic = store.read_collection("clinics")[cid]
+        assert isinstance(clinic, Clinic)
+        clinic.deactivate()
+        store.replace_collection("clinics", {cid: clinic})
+        with pytest.raises(ValidationError):
+            service.book(_ctx(principal, 68), patient_id=pid, doctor_id=did, room_id=rid, slot=slot)
+        store.replace_collection("clinics", {})
+        with pytest.raises(NotFoundError):
+            service.book(_ctx(principal, 69), patient_id=pid, doctor_id=did, room_id=rid, slot=slot)

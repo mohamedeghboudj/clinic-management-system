@@ -344,3 +344,139 @@ class TestPostgresSchedulingRepositories:
         db.queue(rows=[])
         excs = resources.find_exceptions(cid, slot, doctor_id=did, room_id=rid)
         assert len(excs) == 1
+
+    def test_additional_repo_and_sql_mapper_branches(self) -> None:
+        """Cover get-miss, save-success, cursor branches and string/cause mappers."""
+        from clinic_management.infrastructure.persistence._scheduling_sql import (
+            as_datetime,
+            as_time,
+            as_uuid,
+            decode_keyset_cursor,
+            encode_keyset_cursor,
+            sqlstate_of,
+        )
+
+        cid, rid = uuid4(), uuid4()
+        assert as_uuid(str(cid)) == cid
+        assert as_time("08:30:00") == time(8, 30)
+        assert as_datetime("2026-11-09T09:00:00+00:00") == datetime(2026, 11, 9, 9, 0, tzinfo=UTC)
+
+        wrapped = RuntimeError("outer")
+        wrapped.__cause__ = _DriverError("23P01")
+        assert sqlstate_of(wrapped) == "23P01"
+        assert sqlstate_of(RuntimeError("plain")) is None
+
+        with pytest.raises(ValidationError):
+            decode_keyset_cursor("!!!", expected_parts=2)
+        with pytest.raises(ValidationError):
+            decode_keyset_cursor(encode_keyset_cursor(("only-one",)), expected_parts=2)
+
+        db = _QueuedSqlSession()
+        clinic_repo = PostgresClinicRepository(db)
+        room_repo = PostgresRoomRepository(db)
+
+        # Clinic miss and save success
+        db.queue(rows=[])
+        assert clinic_repo.get(cid) is None
+        clinic = _clinic(cid)
+        db.queue(rowcount=1)
+        clinic_repo.save(clinic, expected_version=0)
+
+        # Room miss, hit, save NotFound/ConcurrencyError
+        db.queue(rows=[])
+        assert room_repo.get(cid, rid) is None
+        db.queue(
+            rows=[
+                {
+                    "clinic_id": cid,
+                    "id": rid,
+                    "number": "C-01",
+                    "kind": "CONSULTATION",
+                    "capacity": 1,
+                    "status": "ACTIVE",
+                    "status_reason": None,
+                    "version": 0,
+                }
+            ]
+        )
+        assert room_repo.get(cid, rid) is not None
+        room = Room(id=rid, clinic_id=cid, number="C-01", kind=RoomType.CONSULTATION, capacity=1)
+        db.queue(rowcount=0)
+        db.queue(rows=[])
+        with pytest.raises(NotFoundError):
+            room_repo.save(room, expected_version=0)
+        db.queue(rowcount=0)
+        db.queue(rows=[{"?column?": 1}])
+        with pytest.raises(ConcurrencyError):
+            room_repo.save(room, expected_version=0)
+
+    def test_appointment_repo_and_doctor_cursor_branches(self) -> None:
+        """Cover appointment get/save branches and cursored doctor/schedule queries."""
+        from clinic_management.infrastructure.persistence._scheduling_sql import (
+            encode_keyset_cursor,
+        )
+
+        cid, rid = uuid4(), uuid4()
+        db = _QueuedSqlSession()
+        appt_repo = PostgresAppointmentRepository(db)
+        resources = PostgresSchedulingResources(db)
+
+        db.queue(rows=[])
+        assert appt_repo.get(cid, aid) is None
+        slot = TimeSlot(
+            start=datetime(2026, 11, 9, 9, 0, tzinfo=UTC),
+            end=datetime(2026, 11, 9, 9, 30, tzinfo=UTC),
+        )
+        appt = Appointment(
+            id=aid,
+            clinic_id=cid,
+            patient_id=pid,
+            doctor_id=did,
+            room_id=rid,
+            slot=slot,
+            updated_at=slot.start,
+        )
+        db.queue(rowcount=1)
+        appt_repo.save(appt, expected_version=0)
+        db.queue(rowcount=0)
+        db.queue(rows=[])
+        with pytest.raises(NotFoundError):
+            appt_repo.save(appt, expected_version=0)
+        db.queue(rowcount=0)
+        db.queue(rows=[{"?column?": 1}])
+        with pytest.raises(ConcurrencyError):
+            appt_repo.save(appt, expected_version=0)
+
+        # list_for_doctor missing clinic & cursor branch
+        db.queue(rows=[])
+        with pytest.raises(NotFoundError):
+            appt_repo.list_for_doctor(cid, did, date(2026, 11, 9), PageRequest())
+        db.queue(rows=[{"timezone": "UTC"}])
+        db.queue(
+            rows=[
+                {
+                    "id": aid,
+                    "patient_id": pid,
+                    "doctor_id": did,
+                    "room_id": rid,
+                    "starts_at": slot.start,
+                    "ends_at": slot.end,
+                    "status": "SCHEDULED",
+                    "version": 0,
+                }
+            ]
+        )
+        cur = encode_keyset_cursor((slot.start.isoformat(), str(aid)))
+        assert (
+            len(
+                appt_repo.list_for_doctor(
+                    cid, did, date(2026, 11, 9), PageRequest(cursor=cur)
+                ).items
+            )
+            == 1
+        )
+
+        # list_doctors cursor branch
+        doc_cur = encode_keyset_cursor(("Khelifi", "Amine", str(did)))
+        db.queue(rows=[])
+        assert resources.list_doctors(cid, PageRequest(cursor=doc_cur)).items == ()

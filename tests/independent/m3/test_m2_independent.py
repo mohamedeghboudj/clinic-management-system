@@ -32,13 +32,13 @@ def test_disabled_account_and_auth_version_invalidate_sessions() -> None:
         id=uuid4(),
         person_id=uuid4(),
         username="staff.test",
-        password_hash="argon2id$v=19$synthetic_hash",
+        password_hash="argon2id$v=19$synthetic_hash",  # pragma: allowlist secret
     )
     session = Session(
         id=uuid4(),
         account_id=account.id,
         auth_version=account.auth_version,
-        refresh_token_hash="sha256$synthetic_refresh_hash",
+        refresh_token_hash="sha256$synthetic_refresh_hash",  # pragma: allowlist secret
         created_at=now,
         expires_at=now + timedelta(hours=4),
     )
@@ -65,7 +65,7 @@ def test_expired_and_revoked_sessions_are_invalid() -> None:
         id=uuid4(),
         account_id=uuid4(),
         auth_version=1,
-        refresh_token_hash="sha256$synthetic",
+        refresh_token_hash="sha256$synthetic",  # pragma: allowlist secret
         created_at=now,
         expires_at=now + timedelta(hours=1),
     )
