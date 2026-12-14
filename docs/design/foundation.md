@@ -5,20 +5,9 @@ clock/ID and audit/event/UoW/metrics ports, standard-library clock/UUID adapters
 explicit settings, safe operational logging, test clocks/IDs and transaction fakes.
 See the contract index and source docstrings for exact typed signatures.
 
-## RetryPolicy — DESIGN
+## RetryPolicy
 
-Properties: `max_attempts: int`, `base_delay_seconds: float`,
-`max_delay_seconds: float`. Require positive finite limits and a bounded attempt
-count. Proposed `delay_for(attempt: int, jitter_sample: float) -> float` computes
-capped exponential backoff from explicit jitter in [0,1]; invalid values fail.
-`allows_retry(operation: str, has_idempotency_key: bool) -> bool` allows safe reads
-and same-key commands only. It never blindly retries a payment after response loss.
-
-Consumers: future HTTP/database/gateway adapters. Cross-record use cases own
-idempotency and rollback, not a decorator wrapped around every model method.
-Examples: transient read retries within a deadline; unknown payment first queries
-command status; exhausted retries return DependencyUnavailableError. Confirm
-production deadlines/counts from measurements; no arbitrary loop is implemented.
+The [desktop retry policy](../../src/clinic_management/application/retry.py) caps attempts and elapsed time, applies cancellable backoff and checks committed receipts before replaying the original keyed command. Reads and writes use the same deadline across attempts. See the [connected platform runbook](../runbooks/connected-platform.md) for lost-response recovery.
 
 ## DesktopPreferences — DESIGN
 

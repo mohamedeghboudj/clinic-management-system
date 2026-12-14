@@ -1,2 +1,4 @@
 # IANA timezone data for zoneinfo on Windows and minimal operating systems.
 tzdata==2026.6
+aiohttp==3.14.5
+psycopg[binary]==3.3.9
