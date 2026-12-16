@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, date, datetime
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 from clinic_management.api.scheduling_routes import SchedulingHTTP
+from clinic_management.application.contracts.paging import PageRequest
 from clinic_management.application.contracts.visit import ChangeHint
 from clinic_management.desktop.clients.scheduling import SchedulingClient, TransportClient
 from clinic_management.desktop.presenters.scheduling import SchedulePresenter
@@ -15,6 +17,33 @@ from clinic_management.domain.access.principal import Principal
 from clinic_management.domain.shared.time_slot import TimeSlot
 from tests.unit.api.test_scheduling_http_api import _FakeRequest
 from tests.unit.application.test_booking_workflow import _seed_environment
+
+
+def test_paging_preserves_opaque_schedule_and_resource_cursors() -> None:
+    """Forward each page token unchanged alongside its original listing filters."""
+    transport = AsyncMock(spec=TransportClient)
+    transport.request.return_value = {"items": [], "next_cursor": "next-page"}
+    client = SchedulingClient(transport=transport)
+    doctor = uuid4()
+    day = date(2026, 11, 9)
+    page = PageRequest(limit=3, cursor="opaque-page")
+    result = asyncio.run(client.schedule(doctor_id=doctor, day=day, page=page))
+    assert result.next_cursor == "next-page"
+    transport.request.assert_awaited_once_with(
+        "GET",
+        "/appointments",
+        query={
+            "doctor_id": str(doctor),
+            "day": day.isoformat(),
+            "limit": "3",
+            "cursor": page.cursor,
+        },
+    )
+    rooms = asyncio.run(client.resources(kind="room", page=page))
+    assert rooms.next_cursor == "next-page"
+    transport.request.assert_awaited_with(
+        "GET", "/booking-resources", query={"kind": "room", "limit": "3", "cursor": page.cursor}
+    )
 
 
 class _LoopbackTransport(TransportClient):

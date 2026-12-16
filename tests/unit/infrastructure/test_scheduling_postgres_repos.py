@@ -417,6 +417,7 @@ class TestPostgresSchedulingRepositories:
         )
 
         cid, rid = uuid4(), uuid4()
+        aid, pid, did = uuid4(), uuid4(), uuid4()
         db = _QueuedSqlSession()
         appt_repo = PostgresAppointmentRepository(db)
         resources = PostgresSchedulingResources(db)

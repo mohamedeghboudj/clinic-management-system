@@ -10,8 +10,12 @@ import pytest
 
 from clinic_management.application.contracts.paging import PageRequest
 from clinic_management.application.contracts.visit import CommandContext
+from clinic_management.application.scheduling.auth import (
+    authorize_scheduling,
+    default_scheduling_policy,
+)
 from clinic_management.application.scheduling.service import BookingService
-from clinic_management.domain.access.enums import Role
+from clinic_management.domain.access.enums import Permission, Role
 from clinic_management.domain.access.principal import Principal
 from clinic_management.domain.facilities.clinic import Clinic
 from clinic_management.domain.facilities.enums import RoomType
@@ -157,6 +161,16 @@ def _seed_environment() -> tuple[
 def _ctx(principal: Principal, key_int: int = 500) -> CommandContext:
     """Create a deterministic CommandContext."""
     return CommandContext(principal=principal, key=UUID(int=key_int), correlation_id=uuid4())
+
+
+def test_schedule_read_rejects_other_clinic_before_role_grants() -> None:
+    """A valid in-clinic reader cannot apply that grant to another clinic."""
+    _, _, _, actor, clinic, _, _, _ = _seed_environment()
+    policy = default_scheduling_policy()
+    authorize_scheduling(policy, actor, Permission.APPOINTMENT_READ, resource_clinic_id=clinic)
+    with pytest.raises(PermissionDeniedError) as denied:
+        authorize_scheduling(policy, actor, Permission.APPOINTMENT_READ, resource_clinic_id=uuid4())
+    assert denied.value.code == "ACCESS_DENIED"
 
 
 class TestBookingWorkflow:
