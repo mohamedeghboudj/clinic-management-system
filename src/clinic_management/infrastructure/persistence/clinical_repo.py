@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from uuid import UUID
 
+from clinic_management.application.clinical.codec import (
+    decode_history_cursor,
+    encode_history_cursor,
+)
 from clinic_management.application.contracts.clinical import ClinicalEntrySummary
 from clinic_management.application.contracts.paging import Page, PageRequest
 from clinic_management.application.ports.clinical import ClinicalRepository
@@ -27,10 +31,7 @@ from clinic_management.infrastructure.persistence._clinical_mappers import (
 )
 from clinic_management.infrastructure.persistence.sql import (
     SqlSession,
-    as_utc,
     as_uuid,
-    decode_cursor,
-    encode_cursor,
     raise_mapped_db_error,
 )
 
@@ -307,26 +308,25 @@ class PostgresClinicalRepository(ClinicalRepository):
         page: PageRequest,
     ) -> Page[ClinicalEntrySummary]:
         """Return reverse-chronological history summaries without querying clinical narrative."""
+        cursor_bounds: tuple[object, UUID] | None = None
+        if page.cursor is not None:
+            cursor_bounds = decode_history_cursor(
+                page.cursor, clinic_id=clinic_id, patient_id=patient_id
+            )
         if clinic_id != self.clinic_id:
             return Page(items=(), next_cursor=None)
-        if page.cursor is None:
+        if cursor_bounds is None:
             rows = list(
                 self.conn.execute(
                     _LIST_HISTORY_SQL, (clinic_id, patient_id, page.limit + 1)
                 ).fetchall()
             )
         else:
-            decoded = decode_cursor(page.cursor, required_keys=frozenset({"recorded_at", "id"}))
+            cursor_ts, cursor_id = cursor_bounds
             rows = list(
                 self.conn.execute(
                     _LIST_HISTORY_CURSOR_SQL,
-                    (
-                        clinic_id,
-                        patient_id,
-                        as_utc(decoded["recorded_at"]),
-                        as_uuid(decoded["id"]),
-                        page.limit + 1,
-                    ),
+                    (clinic_id, patient_id, cursor_ts, cursor_id, page.limit + 1),
                 ).fetchall()
             )
         has_more = len(rows) > page.limit
@@ -335,8 +335,8 @@ class PostgresClinicalRepository(ClinicalRepository):
         next_cursor = None
         if has_more and page_rows:
             last = summaries[-1]
-            next_cursor = encode_cursor(
-                {"recorded_at": last.recorded_at.isoformat(), "id": str(last.entry_id)}
+            next_cursor = encode_history_cursor(
+                clinic_id, patient_id, recorded_at=last.recorded_at, entry_id=last.entry_id
             )
         return Page(items=summaries, next_cursor=next_cursor)
 

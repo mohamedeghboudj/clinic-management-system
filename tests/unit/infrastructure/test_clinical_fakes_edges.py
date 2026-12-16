@@ -402,6 +402,7 @@ def test_receipt_fakes_and_policy_edges() -> None:
         clock=FrozenClock(current=T0),
         ids=SequenceIdGenerator([UUID(int=idx) for idx in range(800, 820)]),
         policy=no_field_policy,
+        assigned_staff=memory_patient_assigned_staff,
     )
     with pytest.raises(PermissionDeniedError):
         wf.consultation(principal, consultation_id=CONS_ID)
@@ -474,3 +475,18 @@ def test_workflow_replay_and_stale_finalize_branches() -> None:
     )
     r_rx = workflow.prescribe(rx_ctx, consultation_id=cons.resource_id, items=items)
     assert workflow.prescribe(rx_ctx, consultation_id=cons.resource_id, items=items) == r_rx
+    with pytest.raises(ConflictError) as reuse_err:
+        workflow.prescribe(
+            rx_ctx,
+            consultation_id=cons.resource_id,
+            items=(
+                PrescriptionItem(
+                    medication=Medication(name="OtherMed"),
+                    dose="1",
+                    route="oral",
+                    frequency="od",
+                    duration="1d",
+                ),
+            ),
+        )
+    assert reuse_err.value.code == "COMMAND_CONFLICT"

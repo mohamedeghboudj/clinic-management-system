@@ -7,6 +7,10 @@ from uuid import uuid4
 
 import pytest
 
+from clinic_management.application.clinical.codec import (
+    encode_history_cursor,
+    encode_services_cursor,
+)
 from clinic_management.application.contracts.paging import PageRequest
 from clinic_management.domain.clinical.amendment import ClinicalAmendment
 from clinic_management.domain.clinical.consultation import Consultation
@@ -129,7 +133,7 @@ def test_postgres_catalog_and_billable_source_error_paths() -> None:
         description="Consult",
         price=Money(amount=Decimal("1000.00"), currency="DZD"),
     )
-    cursor_tok = encode_cursor({"code": "SVC-01", "id": str(SVC_ID)})
+    cursor_tok = encode_services_cursor(CLINIC_ID, code="SVC-01", service_id=SVC_ID)
     session = _ScriptedSession(
         [
             _FakeCursor(),
@@ -211,7 +215,7 @@ def test_postgres_consultation_and_entry_edge_branches() -> None:
         "finalized_at": None,
         "version": 0,
     }
-    hist_cursor = encode_cursor({"recorded_at": T0.isoformat(), "id": str(ENTRY_ID)})
+    hist_cursor = encode_history_cursor(CLINIC_ID, PATIENT_ID, recorded_at=T0, entry_id=ENTRY_ID)
     session = _ScriptedSession(
         [
             _FakeCursor(one=None),
@@ -356,3 +360,141 @@ def test_postgres_prescription_repo_edge_branches() -> None:
             expected_version=0,
         )
     repo.save_prescription(rx_two, expected_version=0)
+
+
+def test_postgres_tied_pagination_two_page_reads() -> None:
+    """Verify two-page reads with tied sort keys emit complete non-overlapping pages."""
+    from uuid import UUID
+
+    from tests.support.clinical_fakes import InMemoryClinicalRepository
+    from tests.support.store import MemoryStore
+
+    id_hi = UUID("00000000-0000-0000-0000-000000000333")
+    id_mid = UUID("00000000-0000-0000-0000-000000000332")
+    id_lo = UUID("00000000-0000-0000-0000-000000000331")
+
+    def _hrow(eid: UUID) -> dict[str, object]:
+        """Build synthetic history summary SQL row sharing tied timestamp T0."""
+        return {
+            "id": eid,
+            "patient_id": PATIENT_ID,
+            "kind": "note",
+            "author_id": DOCTOR_ID,
+            "recorded_at": T0,
+            "amended": False,
+        }
+
+    def _srow(sid: UUID, code: str) -> dict[str, object]:
+        """Build synthetic service row for ordered catalog pagination."""
+        row = _service_row(active=True)
+        row["id"] = sid
+        row["code"] = code
+        return row
+
+    hist_session = _ScriptedSession(
+        [
+            _FakeCursor(many=[_hrow(id_hi), _hrow(id_mid), _hrow(id_lo)]),
+            _FakeCursor(many=[_hrow(id_lo)]),
+        ]
+    )
+    repo = PostgresClinicalRepository(hist_session, CLINIC_ID)
+    p1 = repo.list_history(CLINIC_ID, PATIENT_ID, PageRequest(limit=2))
+    assert [i.entry_id for i in p1.items] == [id_hi, id_mid] and p1.next_cursor is not None
+    p2 = repo.list_history(CLINIC_ID, PATIENT_ID, PageRequest(limit=2, cursor=p1.next_cursor))
+    assert [i.entry_id for i in p2.items] == [id_lo] and p2.next_cursor is None
+    assert hist_session.queries[-1][1] == (CLINIC_ID, PATIENT_ID, T0, id_mid, 3)
+
+    svc_session = _ScriptedSession(
+        [
+            _FakeCursor(many=[_srow(id_lo, "A"), _srow(id_mid, "A"), _srow(id_hi, "B")]),
+            _FakeCursor(many=[_srow(id_hi, "B")]),
+        ]
+    )
+    cat = PostgresServiceCatalogRepository(svc_session, CLINIC_ID)
+    sp1 = cat.list_active(CLINIC_ID, PageRequest(limit=2))
+    sp2 = cat.list_active(CLINIC_ID, PageRequest(limit=2, cursor=sp1.next_cursor))
+    assert [s.id for s in (*sp1.items, *sp2.items)] == [id_lo, id_mid, id_hi]
+    assert sp2.next_cursor is None
+
+    store = MemoryStore()
+    mem_clin = InMemoryClinicalRepository(store)
+    for eid in (id_lo, id_mid, id_hi):
+        mem_clin.append_entry(
+            ClinicalEntry(
+                id=eid,
+                clinic_id=CLINIC_ID,
+                patient_id=PATIENT_ID,
+                consultation_id=None,
+                author_id=DOCTOR_ID,
+                kind="note",
+                content="C",
+                recorded_at=T0,
+            )
+        )
+    mp1 = mem_clin.list_history(CLINIC_ID, PATIENT_ID, PageRequest(limit=2))
+    mp2 = mem_clin.list_history(CLINIC_ID, PATIENT_ID, PageRequest(limit=2, cursor=mp1.next_cursor))
+    assert [x.entry_id for x in (*mp1.items, *mp2.items)] == [id_hi, id_mid, id_lo]
+
+
+def test_postgres_scoped_cursor_mismatch_rejections() -> None:
+    """Reject cross-patient, cross-clinic, cross-listing and malformed cursors before SQL."""
+    from clinic_management.application.clinical.codec import (
+        HISTORY_CURSOR_QUERY,
+        SERVICES_CURSOR_QUERY,
+        decode_history_cursor,
+        decode_services_cursor,
+        encode_history_cursor,
+        encode_services_cursor,
+    )
+    from tests.support.clinical_fakes import (
+        InMemoryClinicalRepository,
+        InMemoryServiceCatalogRepository,
+    )
+    from tests.support.store import MemoryStore
+
+    hist_cur = encode_history_cursor(CLINIC_ID, PATIENT_ID, recorded_at=T0, entry_id=ENTRY_ID)
+    svc_cur = encode_services_cursor(CLINIC_ID, code="SVC-01", service_id=SVC_ID)
+    empty_sql = _ScriptedSession([])
+    repo, cat = (
+        PostgresClinicalRepository(empty_sql, CLINIC_ID),
+        PostgresServiceCatalogRepository(empty_sql, CLINIC_ID),
+    )
+    for attempt in (
+        lambda: repo.list_history(CLINIC_ID, uuid4(), PageRequest(cursor=hist_cur)),
+        lambda: repo.list_history(OTHER_CLINIC, PATIENT_ID, PageRequest(cursor=hist_cur)),
+        lambda: repo.list_history(CLINIC_ID, PATIENT_ID, PageRequest(cursor=svc_cur)),
+        lambda: cat.list_active(OTHER_CLINIC, PageRequest(cursor=svc_cur)),
+        lambda: cat.list_active(CLINIC_ID, PageRequest(cursor=hist_cur)),
+        lambda: cat.list_active(CLINIC_ID, PageRequest(cursor="invalid-cursor")),
+    ):
+        with pytest.raises(ValidationError):
+            attempt()
+    assert empty_sql.queries == []
+    for rec_ts in ("bad", "2026-12-01T10:00:00"):
+        bad_cur = encode_cursor(
+            {  # fmt: skip
+                "q": HISTORY_CURSOR_QUERY,
+                "clinic_id": str(CLINIC_ID),
+                "patient_id": str(PATIENT_ID),
+                "recorded_at": rec_ts,
+                "id": str(ENTRY_ID),
+            }
+        )
+        with pytest.raises(ValidationError):
+            decode_history_cursor(bad_cur, clinic_id=CLINIC_ID, patient_id=PATIENT_ID)
+    with pytest.raises(ValidationError):
+        decode_services_cursor(
+            encode_cursor(
+                {"q": SERVICES_CURSOR_QUERY, "clinic_id": str(CLINIC_ID), "code": "A", "id": "bad"}
+            ),
+            clinic_id=CLINIC_ID,
+        )
+    store = MemoryStore()
+    with pytest.raises(ValidationError):
+        InMemoryClinicalRepository(store).list_history(
+            CLINIC_ID, uuid4(), PageRequest(cursor=hist_cur)
+        )
+    with pytest.raises(ValidationError):
+        InMemoryServiceCatalogRepository(store).list_active(
+            OTHER_CLINIC, PageRequest(cursor=svc_cur)
+        )

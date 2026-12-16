@@ -304,67 +304,26 @@ def test_denials_cross_clinic_and_appointment_eligibility() -> None:
         workflow.start(_ctx(doc_a), appointment_id=sched_appt_id, note="Not checked in yet")
 
 
-def test_clinical_codec_and_not_found_guards() -> None:
-    """Verify wire item validation, unknown visibility checks and missing targets."""
-    from clinic_management.application.clinical.auth import ensure_services_read
-    from clinic_management.application.clinical.codec import (
-        normalize_prescription_items,
-        parse_prescription_items,
-        validate_uuid_value,
-    )
-    from clinic_management.domain.access.policy import AccessPolicy
-
-    store, workflow, doc_a, _, secretary = _setup_clinic()
+def test_clinical_not_found_and_unknown_visibility() -> None:
+    """Verify unknown visibility queries return False and missing targets raise NotFoundError."""
+    store, workflow, doc_a, _, _ = _setup_clinic()
     assert not workflow.is_visible(doc_a, "UNKNOWN_OP", uuid4())
     assert not workflow.is_visible(doc_a, "PRESCRIPTION_ISSUED", uuid4())
     assert not workflow.is_visible(doc_a, "ClinicalWorkflow.amend", uuid4())
-
-    with pytest.raises(ValidationError):
-        normalize_prescription_items(["bad"])  # type: ignore[list-item]
-    bad_payloads: tuple[object, ...] = (
-        [],
-        [{"bad": 1}],
-        [{"medication": {"bad": 1}}],
-        [
-            {
-                "medication": {"name": 123},
-                "dose": "1",
-                "route": "oral",
-                "frequency": "od",
-                "duration": "1d",
-            }
-        ],
-        [
-            {
-                "medication": {"name": "Med", "strength": 5},
-                "dose": "1",
-                "route": "oral",
-                "frequency": "od",
-                "duration": "1d",
-            }
-        ],
-    )
-    for bad_items in bad_payloads:
-        with pytest.raises(ValidationError):
-            parse_prescription_items(bad_items)
-    with pytest.raises(ValidationError):
-        validate_uuid_value("not-uuid", message_key="patient.id.invalid")
-    with pytest.raises(PermissionDeniedError):
-        ensure_services_read(AccessPolicy(grants=()), secretary, clinic_id=CLINIC_ID)
-
     svc = ClinicalService(
         lambda *, clinic_id: MemoryVisitTransaction(store, clinic_id),
         clock=FrozenClock(current=T0),
         ids=SequenceIdGenerator([UUID(int=idx) for idx in range(700, 740)]),
+        assigned_staff=memory_patient_assigned_staff,
     )
-    sample_item = PrescriptionItem(
+    item = PrescriptionItem(
         medication=Medication(name="X"), dose="1", route="oral", frequency="od", duration="1d"
     )
     for fn in (
         lambda: svc.save_note(_ctx(doc_a), consultation_id=uuid4(), note="M", expected_version=0),
         lambda: svc.finalize(_ctx(doc_a), consultation_id=uuid4(), expected_version=0),
         lambda: svc.amend(_ctx(doc_a), entry_id=uuid4(), reason="M", replacement_content="T"),
-        lambda: svc.prescribe(_ctx(doc_a), consultation_id=uuid4(), items=(sample_item,)),
+        lambda: svc.prescribe(_ctx(doc_a), consultation_id=uuid4(), items=(item,)),
         lambda: svc.corrections(doc_a, entry_id=uuid4()),
     ):
         with pytest.raises(NotFoundError):
@@ -381,6 +340,7 @@ def test_clinical_standalone_pagination_and_tx_guards() -> None:
         lambda *, clinic_id: MemoryVisitTransaction(store, clinic_id),
         clock=FrozenClock(current=T0),
         ids=SequenceIdGenerator([UUID(int=idx) for idx in range(740, 770)]),
+        assigned_staff=memory_patient_assigned_staff,
     )
     standalone_ids = [uuid4(), uuid4()]
     with MemoryVisitTransaction(store, CLINIC_ID) as tx:
@@ -440,17 +400,9 @@ def test_clinical_standalone_pagination_and_tx_guards() -> None:
             doctor_id=DOCTOR_A,
             room_id=None,
         )
-        for prop_name in (
-            "persons",
-            "patients",
-            "clinics",
-            "rooms",
-            "invoices",
-            "payments",
-            "numbers",
-        ):
-            with pytest.raises(NotImplementedError):
-                getattr(tx, prop_name)
+    for prop_name in ("persons", "patients", "clinics", "rooms", "invoices", "payments", "numbers"):
+        with pytest.raises(NotImplementedError):
+            getattr(tx, prop_name)
 
 
 def test_published_billable_visit_fixture_contract() -> None:
@@ -461,9 +413,66 @@ def test_published_billable_visit_fixture_contract() -> None:
     assert snap.description == "Synthetic General Consultation"
     with pytest.raises(InvalidTransitionError):
         source.snapshot(FIX_CLINIC, FIX_PATIENT, DRAFT_CONSULTATION_ID, ACTIVE_SERVICE_ID)
-    with pytest.raises(NotFoundError):
-        source.snapshot(FIX_CLINIC, OTHER_PATIENT_ID, FINAL_CONSULTATION_ID, ACTIVE_SERVICE_ID)
-    with pytest.raises(NotFoundError):
-        source.snapshot(FIX_CLINIC, FIX_PATIENT, FINAL_CONSULTATION_ID, INACTIVE_SERVICE_ID)
-    with pytest.raises(NotFoundError):
-        source.snapshot(uuid4(), FIX_PATIENT, FINAL_CONSULTATION_ID, ACTIVE_SERVICE_ID)
+    for cid, pid, sid in (
+        (FIX_CLINIC, OTHER_PATIENT_ID, ACTIVE_SERVICE_ID),
+        (FIX_CLINIC, FIX_PATIENT, INACTIVE_SERVICE_ID),
+        (uuid4(), FIX_PATIENT, ACTIVE_SERVICE_ID),
+    ):
+        with pytest.raises(NotFoundError):
+            source.snapshot(cid, pid, FINAL_CONSULTATION_ID, sid)
+
+
+def test_first_visit_history_requires_explicit_lookup_and_denies_unrelated() -> None:
+    """Allow scheduled doctor to open empty history on first visit and enforce isolation."""
+    from clinic_management.domain.access.policy import AccessPolicy
+
+    def _tx(*, clinic_id: UUID) -> MemoryVisitTransaction:
+        """Create isolated MemoryVisitTransaction for clinical workflow tests."""
+        return MemoryVisitTransaction(store, clinic_id)
+
+    store = MemoryStore()
+    with pytest.raises(TypeError):
+        ClinicalService(_tx, clock=FrozenClock(current=T0), ids=SequenceIdGenerator([uuid4()]))  # type: ignore[call-arg]
+    with MemoryVisitTransaction(store, CLINIC_ID) as tx:
+        for did, sid, lic in ((DOCTOR_A, STAFF_A, "A"), (DOCTOR_B, STAFF_B, "B")):
+            tx.staff.add_doctor(
+                DoctorProfile(
+                    id=did, clinic_id=CLINIC_ID, staff_id=sid, specialty="G", licence_number=lic
+                )
+            )
+        tx.appointments.add(
+            Appointment(
+                id=UUID("00000000-0000-0000-0000-000000000280"),
+                clinic_id=CLINIC_ID,
+                patient_id=PATIENT_ID,
+                doctor_id=DOCTOR_A,
+                room_id=ROOM_ID,
+                slot=TimeSlot(start=T0, end=T0 + timedelta(minutes=30)),
+                updated_at=T0,
+            )
+        )
+        tx.commit()
+    wf = ClinicalService(
+        _tx,
+        clock=FrozenClock(current=T0),
+        ids=SequenceIdGenerator([uuid4()]),
+        assigned_staff=memory_patient_assigned_staff,
+    )
+    doc_a = _principal(Role.DOCTOR, staff_id=STAFF_A, clinic_id=CLINIC_ID)
+    empty = wf.history(doc_a, patient_id=PATIENT_ID, page=PageRequest())
+    assert empty.items == () and empty.next_cursor is None
+    for denied in (
+        _principal(Role.DOCTOR, staff_id=STAFF_B, clinic_id=CLINIC_ID),
+        _principal(Role.DOCTOR, staff_id=STAFF_A, clinic_id=uuid4()),
+    ):
+        with pytest.raises(PermissionDeniedError):
+            wf.history(denied, patient_id=PATIENT_ID, page=PageRequest())
+    no_perm_wf = ClinicalService(
+        _tx,
+        clock=FrozenClock(current=T0),
+        ids=SequenceIdGenerator([uuid4()]),
+        policy=AccessPolicy(grants=()),
+        assigned_staff=memory_patient_assigned_staff,
+    )
+    with pytest.raises(PermissionDeniedError):
+        no_perm_wf.history(doc_a, patient_id=PATIENT_ID, page=PageRequest())

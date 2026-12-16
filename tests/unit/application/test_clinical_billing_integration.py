@@ -10,7 +10,7 @@ from uuid import UUID
 import pytest
 
 from clinic_management.application.billing.workflow import BillingWorkflowService
-from clinic_management.application.clinical.queries import ClinicalQueries, default_assigned_staff
+from clinic_management.application.clinical.queries import ClinicalQueries
 from clinic_management.application.contracts.paging import PageRequest
 from clinic_management.application.contracts.visit import CommandContext
 from clinic_management.application.ports.visit_transaction import TransactionFactory
@@ -32,6 +32,7 @@ from tests.independent.m4.clinical_fixtures import (
 )
 from tests.support.billing_fixtures import issued_invoice, payment
 from tests.support.billing_workflow import WorkflowFactory, WorkflowState
+from tests.support.clinical_transaction import memory_patient_assigned_staff
 from tests.support.clock import FrozenClock
 from tests.support.ids import SequenceIdGenerator
 from tests.support.store import MemoryStore
@@ -178,7 +179,7 @@ def test_clinical_query_visibility_composes_billing_receipt_authorization() -> N
     queries = ClinicalQueries(
         cast("TransactionFactory", BillingRepositoryFactory()),
         policy=_billing_policy(),
-        assigned_staff=default_assigned_staff,
+        assigned_staff=memory_patient_assigned_staff,
     )
     secretary = _cashier()
     assert queries.is_visible(secretary, "INVOICE_DRAFTED", invoice.id)

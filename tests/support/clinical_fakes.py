@@ -6,6 +6,12 @@ from copy import deepcopy
 from dataclasses import dataclass
 from uuid import UUID
 
+from clinic_management.application.clinical.codec import (
+    decode_history_cursor,
+    decode_services_cursor,
+    encode_history_cursor,
+    encode_services_cursor,
+)
 from clinic_management.application.contracts.clinical import ClinicalEntrySummary
 from clinic_management.application.contracts.paging import Page, PageRequest
 from clinic_management.application.contracts.visit import ServiceSnapshot
@@ -46,18 +52,22 @@ class AmendmentWrapper(Entity):
     payload: ClinicalAmendment
 
 
-def _slice_with_cursor(
+def _slice_services(
+    clinic_id: UUID,
     items: list[ServiceCatalogItem],
     page: PageRequest,
 ) -> Page[ServiceCatalogItem]:
-    """Slice ordered service catalogue records using a stable opaque keyset cursor."""
-    start = 0
+    """Slice ordered service catalogue records using a scoped keyset cursor."""
     if page.cursor is not None:
-        matched = [idx for idx, row in enumerate(items) if f"{row.code}:{row.id}" > page.cursor]
-        start = matched[0] if matched else len(items)
-    chunk = items[start : start + page.limit]
+        cursor_code, cursor_id = decode_services_cursor(page.cursor, clinic_id=clinic_id)
+        filtered = [item for item in items if (item.code, item.id) > (cursor_code, cursor_id)]
+    else:
+        filtered = items
+    chunk = filtered[: page.limit]
     next_cursor = (
-        f"{chunk[-1].code}:{chunk[-1].id}" if len(items) > start + page.limit and chunk else None
+        encode_services_cursor(clinic_id, code=chunk[-1].code, service_id=chunk[-1].id)
+        if len(filtered) > page.limit and chunk
+        else None
     )
     return Page(items=tuple(chunk), next_cursor=next_cursor)
 
@@ -154,6 +164,11 @@ class InMemoryClinicalRepository(ClinicalRepository):
         self, clinic_id: UUID, patient_id: UUID, page: PageRequest
     ) -> Page[ClinicalEntrySummary]:
         """Return reverse-chronological patient entry summaries without clinical narrative."""
+        cursor_bounds: tuple[object, UUID] | None = None
+        if page.cursor is not None:
+            cursor_bounds = decode_history_cursor(
+                page.cursor, clinic_id=clinic_id, patient_id=patient_id
+            )
         amendment_rows = self.store.read_collection("clinical_amendments").values()
         amended_ids = {
             row.payload.entry_id
@@ -167,7 +182,7 @@ class InMemoryClinicalRepository(ClinicalRepository):
             and row.payload.clinic_id == clinic_id
             and row.payload.patient_id == patient_id
         ]
-        entries.sort(key=lambda e: (-e.recorded_at.timestamp(), str(e.id)), reverse=False)
+        entries.sort(key=lambda e: (e.recorded_at, e.id), reverse=True)
         summaries = [
             ClinicalEntrySummary(
                 entry_id=entry.id,
@@ -179,17 +194,18 @@ class InMemoryClinicalRepository(ClinicalRepository):
             )
             for entry in entries
         ]
-        start = 0
-        if page.cursor is not None:
-            for idx, summary in enumerate(summaries):
-                if f"{int(-summary.recorded_at.timestamp())}:{summary.entry_id}" == page.cursor:
-                    start = idx + 1
-                    break
-        chunk = summaries[start : start + page.limit]
+        if cursor_bounds is not None:
+            cursor_ts, cursor_id = cursor_bounds
+            summaries = [
+                s for s in summaries if (s.recorded_at, s.entry_id) < (cursor_ts, cursor_id)
+            ]
+        chunk = summaries[: page.limit]
         next_cursor = None
-        if len(summaries) > start + page.limit and chunk:
+        if len(summaries) > page.limit and chunk:
             last = chunk[-1]
-            next_cursor = f"{int(-last.recorded_at.timestamp())}:{last.entry_id}"
+            next_cursor = encode_history_cursor(
+                clinic_id, patient_id, recorded_at=last.recorded_at, entry_id=last.entry_id
+            )
         return Page(items=tuple(chunk), next_cursor=next_cursor)
 
     def get_prescription(self, clinic_id: UUID, prescription_id: UUID) -> Prescription | None:
@@ -271,8 +287,8 @@ class InMemoryServiceCatalogRepository(ServiceCatalogRepository):
             for item in self.store.read_collection("services").values()
             if isinstance(item, ServiceCatalogItem) and item.clinic_id == clinic_id and item.active
         ]
-        active.sort(key=lambda item: (item.code, str(item.id)))
-        return _slice_with_cursor(active, page)
+        active.sort(key=lambda item: (item.code, item.id))
+        return _slice_services(clinic_id, active, page)
 
 
 class InMemoryBillableVisitSource(BillableVisitSource):

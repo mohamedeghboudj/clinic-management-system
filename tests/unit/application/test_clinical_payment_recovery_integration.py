@@ -25,6 +25,7 @@ from clinic_management.domain.billing.enums import PaymentMethod
 from clinic_management.domain.billing.invoice import Invoice
 from clinic_management.domain.shared.errors import DependencyUnavailableError
 from clinic_management.domain.shared.money import Money
+from tests.support.clinical_transaction import memory_patient_assigned_staff
 from tests.support.clock import FrozenClock
 from tests.support.ids import SequenceIdGenerator
 from tests.support.store import MemoryStore
@@ -60,7 +61,9 @@ def _services(store: MemoryStore) -> tuple[ClinicalService, BillingWorkflowServi
     ids = SequenceIdGenerator(tuple(UUID(int=value) for value in range(7001, 7040)))
     clock = FrozenClock(current=FIXED_AT)
     return (
-        ClinicalService(transactions, clock=clock, ids=ids),
+        ClinicalService(
+            transactions, clock=clock, ids=ids, assigned_staff=memory_patient_assigned_staff
+        ),
         BillingWorkflowService(transactions, billing_policy(), clock, ids),
     )
 

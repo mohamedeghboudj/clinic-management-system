@@ -18,6 +18,9 @@ from clinic_management.application.ports.identity import IdGenerator
 from clinic_management.bootstrap.serve import FeatureAdapters
 from clinic_management.domain.access.policy import AccessPolicy
 from clinic_management.domain.access.principal import Principal
+from clinic_management.infrastructure.persistence.clinical_catalog import (
+    postgres_patient_assigned_staff,
+)
 from clinic_management.infrastructure.persistence.integration import (
     bind_clinical_billing_repositories,
 )
@@ -59,6 +62,7 @@ class ConnectedFeatures:
             clock=self._clock,
             ids=self._identifiers,
             policy=self._policy,
+            assigned_staff=postgres_patient_assigned_staff,
         )
         billing = BillingWorkflowService(
             transactions,
