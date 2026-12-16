@@ -233,7 +233,10 @@ class SupabaseIdentityProvider(IdentityProvider):
                     "SELECT id, enabled, auth_version FROM clinic_app.account WHERE id = %s",
                     (claims.sub,),
                 ).fetchone()
-                if not account or not account["enabled"]:
+                if not account:
+                    # Clinic-scoped RLS also hides the account when membership is absent.
+                    raise PermissionDeniedError(code="ACCESS_DENIED", message_key="clinic.denied")
+                if not account["enabled"]:
                     raise AuthenticationError(
                         code="UNAUTHENTICATED", message_key="auth.account.disabled"
                     )

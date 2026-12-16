@@ -129,8 +129,12 @@ def test_patient_repository_search_pagination_and_concurrency() -> None:
     assert loaded_patient is not None
     assert loaded_patient.patient_number == "PAT-000001"
 
-    conn.execute.return_value.fetchone.return_value = {"total": 4}
-    assert repo.next_patient_number(CLINIC_A_ID) == "PAT-000005"
+    conn.execute.return_value.fetchone.return_value = {"last_number": 17}
+    assert repo.next_patient_number(CLINIC_A_ID) == "PAT-000018"
+    lock, read = conn.execute.call_args_list[-2:]
+    assert "pg_advisory_xact_lock" in lock.args[0]
+    assert lock.args[1] == (f"patient-number:{CLINIC_A_ID}",)
+    assert "MAX(" in read.args[0] and read.args[1] == (CLINIC_A_ID,)
 
     page2 = repo.search(CLINIC_A_ID, "Ya", PageRequest(limit=1, cursor=page.next_cursor))
     assert len(page2.items) == 1

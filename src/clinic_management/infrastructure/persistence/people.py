@@ -320,11 +320,18 @@ class PostgresPatientRepository(PatientRepository):
         """Allocate the next sequential clinic-scoped patient number."""
         if clinic_id != self.clinic_id:
             raise ValueError("Patient clinic mismatch")
+        # Serialize allocations until the registering transaction commits. A separate
+        # read then sees the previous writer's committed number at READ COMMITTED.
+        self.conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+            (f"patient-number:{clinic_id}",),
+        )
         row = self.conn.execute(
-            "SELECT COUNT(*) AS total FROM clinic_app.patient WHERE clinic_id = %s",
+            "SELECT COALESCE(MAX(substring(patient_number FROM '^PAT-([0-9]+)$')::numeric), 0) "
+            "AS last_number FROM clinic_app.patient WHERE clinic_id = %s",
             (clinic_id,),
         ).fetchone()
-        seq = (int(row["total"]) if row else 0) + 1
+        seq = (int(row["last_number"]) if row else 0) + 1
         return f"PAT-{seq:06d}"
 
 
