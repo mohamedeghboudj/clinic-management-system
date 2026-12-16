@@ -314,6 +314,13 @@ def test_resolve_principal_rejects_disabled_missing_cross_clinic_and_revoked() -
             token, clinic_id=CLINIC_A_ID, at=FIXED_NOW
         )
 
+    hidden_account = _mock_db(account=None, membership=None, roles=[])
+    with pytest.raises(PermissionDeniedError) as denied:
+        SupabaseIdentityProvider(db=hidden_account, settings=_settings()).resolve_principal(
+            token, clinic_id=CLINIC_B_ID, at=FIXED_NOW
+        )
+    assert denied.value.message_key == "clinic.denied"
+
     no_membership_db = _mock_db(
         account={"id": DOCTOR_ACCOUNT_ID, "enabled": True, "auth_version": 1},
         membership=None,
