@@ -15,6 +15,7 @@ from clinic_management.domain.access.enums import Role
 from clinic_management.domain.shared.errors import (
     AuthenticationError,
     DependencyUnavailableError,
+    PermissionDeniedError,
 )
 from clinic_management.infrastructure.identity.jwt import verify_hs256_jwt
 from clinic_management.infrastructure.identity.supabase import (
@@ -318,7 +319,7 @@ def test_resolve_principal_rejects_disabled_missing_cross_clinic_and_revoked() -
         membership=None,
         roles=[],
     )
-    with pytest.raises(AuthenticationError):
+    with pytest.raises(PermissionDeniedError):
         SupabaseIdentityProvider(db=no_membership_db, settings=_settings()).resolve_principal(
             token, clinic_id=CLINIC_B_ID, at=FIXED_NOW
         )
@@ -333,7 +334,7 @@ def test_resolve_principal_rejects_disabled_missing_cross_clinic_and_revoked() -
         },
         roles=[],
     )
-    with pytest.raises(AuthenticationError):
+    with pytest.raises(PermissionDeniedError):
         SupabaseIdentityProvider(db=inactive_membership_db, settings=_settings()).resolve_principal(
             token, clinic_id=CLINIC_A_ID, at=FIXED_NOW
         )

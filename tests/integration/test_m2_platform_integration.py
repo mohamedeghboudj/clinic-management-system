@@ -22,9 +22,14 @@ from clinic_management.desktop.clients.patients import PatientApiClient
 from clinic_management.desktop.clients.visit import VisitClient
 from clinic_management.domain.access.principal import Principal
 from clinic_management.domain.shared.contact import ContactInfo
-from clinic_management.domain.shared.errors import AuthenticationError, ConflictError
+from clinic_management.domain.shared.errors import (
+    AuthenticationError,
+    ConflictError,
+    PermissionDeniedError,
+)
 from clinic_management.infrastructure.persistence.postgres import Database
 from clinic_management.infrastructure.persistence.transaction import PostgresTransactions
+from scripts import check_hosted_identity
 from tests.support.clock import FrozenClock
 from tests.support.ids import SequenceIdGenerator
 from tests.support.m2_fixtures import (
@@ -53,6 +58,8 @@ async def _exercise_connected_patient_flow() -> None:
         def resolve_principal(self, token: str, *, clinic_id: UUID, at: datetime) -> Principal:
             """Return secretary for valid token, else raise AuthenticationError."""
             if token == "valid-token":
+                if clinic_id != secretary.clinic_id:
+                    raise PermissionDeniedError(code="ACCESS_DENIED", message_key="clinic.denied")
                 return secretary
             raise AuthenticationError(code="UNAUTHENTICATED", message_key="auth.required")
 
@@ -69,6 +76,11 @@ async def _exercise_connected_patient_flow() -> None:
     app = make_app(gateway, _Resolver(), patient_routes(service))
 
     async with TestServer(app) as server, ClientSession() as http_session:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(check_hosted_identity, "DEVELOPMENT_API", str(server.make_url("/api/v1")))
+            await check_hosted_identity.verify_staff(
+                secretary.clinic_id, next(iter(secretary.roles)), "valid-token"
+            )
         settings = DesktopSettings(
             api_base_url=str(server.make_url("/api/v1")),
             request_timeout_seconds=5.0,

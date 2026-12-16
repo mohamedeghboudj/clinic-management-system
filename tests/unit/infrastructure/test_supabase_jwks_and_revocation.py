@@ -219,6 +219,18 @@ def test_account_wide_invalidation_without_auth_version_claim() -> None:
     with pytest.raises(AuthenticationError):
         provider_b.resolve_principal(old_token, clinic_id=CLINIC_A_ID, at=reset_at)
 
+    # Tokens minted in the reset second, or without an issuance time, cannot prove freshness.
+    for issued_at in (None, int(reset_at.timestamp())):
+        claims = dict(old_claims)
+        if issued_at is None:
+            del claims["iat"]
+        else:
+            claims["iat"] = issued_at
+        token = pyjwt.encode(claims, priv, algorithm="ES256", headers={"kid": "key-1"})
+        with pytest.raises(AuthenticationError) as denied:
+            provider_b.resolve_principal(token, clinic_id=CLINIC_A_ID, at=reset_at)
+        assert denied.value.message_key == "auth.session.invalidated"
+
     fresh_claims = {
         **old_claims,
         "iat": int((reset_at + timedelta(seconds=1)).timestamp()),

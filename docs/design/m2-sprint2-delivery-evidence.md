@@ -23,8 +23,8 @@
 | Check | Command | Observed Result |
 |---|---|---|
 | Clean hashed install | `python -m pip install --require-hashes -r requirements-dev.txt` | Passed in fresh Python 3.14.11 Conda prefix (`../clinic-pr59-clean`) with `pip==26.2.2`, `setuptools==84.2.1`, `PyJWT[crypto]==2.15.1` |
-| Hosted platform baseline | `python -m scripts.check_hosted_platform` | Timed out after 120s on `GET /api/v1/health/ready` (`TimeoutError`); authenticated `GET /api/v1/me` pending integration owner deployment of PR #59 adapters, `20261209104500`, and synthetic staff account provisioning |
-| Test suite + branch coverage | `python -m pytest --cov --cov-report=term-missing --cov-report=json` | Simulated/unit & loopback suite passed (`837+ passed, 1 skipped` — `tests/integration/test_platform_postgres.py` requires isolated remote race fixture) |
+| Hosted platform baseline | `python -m scripts.check_hosted_platform` | Readiness passed on December 16. Anonymous HTTP and WebSocket requests returned 401. Authenticated hosted verification is pending. |
+| Test suite + branch coverage | `python -m pytest --cov --cov-report=term-missing --cov-report=json` | Simulated/unit & loopback suite passed (`837 passed, 1 skipped` — `tests/integration/test_platform_postgres.py` requires isolated remote race fixture) |
 | Per-module coverage | `python -m scripts.check_coverage` | Passed (0 modules below 80%) |
 | Formatting | `python -m ruff format --check src tests scripts` | Passed |
 | Linting | `python -m ruff check src tests scripts` | Passed (0 errors) |
@@ -44,7 +44,17 @@
 - **Denied (simulated/unit & loopback):** Expired/invalid/tampered/wrong-issuer/wrong-audience/unknown-`kid` JWTs and JWKS outages fail closed; disabled accounts, inactive memberships, stale `auth_version` claims, pre-reset hosted tokens (`iat <= invalidated_before`), and revoked sessions (`session_id`) are rejected across fresh provider instances; cross-clinic `X-Clinic-ID` returns 403; `DOCTOR` attempting `POST /api/v1/patients` returns 403; billing staff (`MANAGER`) searching patients sees masked `phone=None`; idempotency key reuse with changed payload returns 409; unknown JSON fields return 422.
 - **Hosted deployment status:** `Pending` — authenticated `GET /api/v1/me` (200 with clinic/roles and `Cache-Control: no-store`, plus 403 on unauthorized clinic) requires the integration owner to deploy the composed PR #59 adapters to `https://clinic-management-system-a5zx.onrender.com`, apply `20261209104500_session_revocation.sql`, and supply the invited synthetic staff account credentials.
 
-## 4. Remaining Team Dependencies
+## 4. Hosted acceptance
+
+Run `python -m scripts.check_hosted_identity` from the repository root after
+the composed service and migration are deployed. Use a synthetic staff account.
+Enter the clinic UUID and expected role, then supply a short-lived access token
+at the hidden prompt. The tool only contacts the fixed development host. It
+checks anonymous denial, authenticated identity, the no-store response policy
+and a 403 for an unrelated clinic. Record the tested revision and outcomes only.
+The loopback test covers these identity assertions independently of deployment.
+
+## 5. Remaining Team Dependencies
 
 - **M3:** Independent testing against the composed service and isolated remote database.
 - **M4:** Review of clinical assignment (`CLINICAL_READ` / `ASSIGNED`) and scheduling handoff (`select_patient`).

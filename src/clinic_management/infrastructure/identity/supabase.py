@@ -22,6 +22,7 @@ from clinic_management.domain.shared._invariants import require_utc
 from clinic_management.domain.shared.errors import (
     AuthenticationError,
     DependencyUnavailableError,
+    PermissionDeniedError,
 )
 from clinic_management.infrastructure.identity.jwt import (
     JwksClient,
@@ -244,9 +245,7 @@ class SupabaseIdentityProvider(IdentityProvider):
                     (clinic_id, claims.sub),
                 ).fetchone()
                 if not membership or not membership["active"]:
-                    raise AuthenticationError(
-                        code="UNAUTHENTICATED", message_key="auth.membership.invalid"
-                    )
+                    raise PermissionDeniedError(code="ACCESS_DENIED", message_key="clinic.denied")
 
                 role_rows = conn.execute(
                     "SELECT role FROM clinic_app.membership_role "
