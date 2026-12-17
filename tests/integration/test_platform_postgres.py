@@ -31,7 +31,7 @@ def fixture(db: Database, clinic: UUID) -> tuple[Principal, UUID]:
             "SELECT m.id,m.account_id,i.id AS bill FROM clinic_app.clinic c "
             "JOIN clinic_app.membership m ON m.clinic_id=c.id "
             "JOIN clinic_app.invoice i ON i.clinic_id=c.id "
-            "WHERE c.id=%s AND c.name=%s",
+            "WHERE c.id=%s AND c.name=%s AND i.number='fixture-' || i.id::text",
             (clinic, "platform-test-" + str(clinic)),
         ).fetchone()
         assert row
@@ -148,8 +148,13 @@ async def run_live(clinic: UUID) -> None:
             server.make_url(PREFIX + "/events"), headers=headers
         ) as socket:
             receipt = await asyncio.to_thread(race, runtime, ctx, bill)
-            hint = await asyncio.wait_for(socket.receive_json(), 30)
-            assert hint["entity_id"] == str(receipt.resource_id)
+            # Other committed payments may be published between subscription and this race.
+            async with asyncio.timeout(30):
+                while True:
+                    hint = await socket.receive_json()
+                    if hint["entity_id"] == str(receipt.resource_id):
+                        break
+            assert hint["event_type"] == "PAYMENT_RECORDED"
             async with first.get(
                 server.make_url(PREFIX + "/commands/" + str(ctx.key)), headers=headers
             ) as result:
