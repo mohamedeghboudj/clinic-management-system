@@ -82,6 +82,8 @@ class _QueuedSqlSession:
     def execute(self, query: str, params: Sequence[Any] = ()) -> _FakeCursor:
         """Record call and return next queued cursor or raise queued error."""
         self.calls.append((query, params))
+        if query.startswith("SELECT pg_advisory_xact_lock"):
+            return _FakeCursor()
         if not self.responses:
             return _FakeCursor()
         nxt = self.responses.pop(0)
@@ -439,6 +441,8 @@ class TestPostgresSchedulingRepositories:
         )
         db.queue(rowcount=1)
         appt_repo.save(appt, expected_version=0)
+        assert db.calls[-3][1] == (f"appointment:{cid}:doctor:{did}",)
+        assert db.calls[-2][1] == (f"appointment:{cid}:room:{rid}",)
         db.queue(rowcount=0)
         db.queue(rows=[])
         with pytest.raises(NotFoundError):
