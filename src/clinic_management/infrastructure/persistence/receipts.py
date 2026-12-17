@@ -1,5 +1,6 @@
 """Actor-scoped receipt storage and serialized command replay."""
 
+from datetime import UTC
 from hashlib import sha256
 from hmac import compare_digest
 from uuid import UUID
@@ -34,7 +35,7 @@ def receipt_from(row: DictRow) -> CommandReceipt:
         operation=row["operation"],
         resource_id=row["result_id"],
         resource_version=row["result_version"],
-        committed_at=row["committed_at"],
+        committed_at=row["committed_at"].astimezone(UTC),
     )
 
 
