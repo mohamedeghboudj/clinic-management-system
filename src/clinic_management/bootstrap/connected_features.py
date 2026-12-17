@@ -11,6 +11,7 @@ from clinic_management.api.billing import BillingApi
 from clinic_management.api.billing_routes import routes as billing_routes
 from clinic_management.api.clinical_routes import clinical_aiohttp_routes
 from clinic_management.api.platform import Resolver
+from clinic_management.application.billing.visibility import BILLING_OPERATIONS, BillingVisibility
 from clinic_management.application.billing.workflow import BillingWorkflowService
 from clinic_management.application.clinical import ClinicalService
 from clinic_management.application.ports.clock import Clock
@@ -45,6 +46,7 @@ class ConnectedFeatures:
         self._clock = clock
         self._identifiers = identifiers
         self._clinical: ClinicalService | None = None
+        self._billing: BillingVisibility | None = None
 
     def adapters(self) -> FeatureAdapters:
         """Return the M1 adapter bundle consumed by ``bootstrap.serve.application``."""
@@ -71,12 +73,17 @@ class ConnectedFeatures:
             self._identifiers,
         )
         self._clinical = clinical
+        self._billing = BillingVisibility(transactions, self._policy)
         billing_api = BillingApi(billing, command_status=None, identifiers=self._identifiers)
         clinical_routes = cast("tuple[web.RouteDef, ...]", tuple(clinical_aiohttp_routes(clinical)))
         return clinical_routes + billing_routes(billing_api)
 
     def visible(self, principal: Principal, operation_or_event: str, entity_id: UUID) -> bool:
-        """Authorize clinical and billing receipts through the composed clinical query policy."""
+        """Route receipt and event authorization to the feature owning the record."""
+        if operation_or_event in BILLING_OPERATIONS:
+            return self._billing is not None and self._billing.is_visible(
+                principal, operation_or_event, entity_id
+            )
         clinical = self._clinical
         if clinical is None:
             return False

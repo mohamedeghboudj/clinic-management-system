@@ -14,8 +14,8 @@ from aiohttp.test_utils import TestServer
 
 from clinic_management.api.billing import BillingApi
 from clinic_management.application.billing._helpers import find_payment
+from clinic_management.application.billing.visibility import BillingVisibility
 from clinic_management.application.billing.workflow import BillingWorkflowService
-from clinic_management.application.clinical.queries import ClinicalQueries
 from clinic_management.application.contracts.visit import CommandContext, CommandReceipt
 from clinic_management.application.ports.billing import PaymentRepository
 from clinic_management.domain.access.enums import AccessScope, Permission, Role
@@ -32,7 +32,6 @@ from clinic_management.domain.shared.errors import (
     PermissionDeniedError,
 )
 from clinic_management.domain.shared.money import Money
-from tests.support.clinical_transaction import memory_patient_assigned_staff
 from tests.support.clock import FrozenClock
 from tests.support.ids import SequenceIdGenerator
 from tests.support.store import MemoryStore
@@ -246,10 +245,9 @@ def test_reversal_visibility_uses_real_clinic_scoped_repository() -> None:
     assert repository.get_reversal(UUID(int=9401), receipt.resource_id) is None
     assert repository.get_reversal(CLINIC_ID, UUID(int=99999)) is None
 
-    queries = ClinicalQueries(
+    queries = BillingVisibility(
         transaction_factory(store),
         policy=reversal_policy(),
-        assigned_staff=memory_patient_assigned_staff,
     )
     for operation in ("BillingWorkflow.reverse", "PAYMENT_REVERSED"):
         assert queries.is_visible(cashier, operation, receipt.resource_id)
