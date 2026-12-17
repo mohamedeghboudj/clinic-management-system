@@ -49,6 +49,7 @@ def test_adapters_keep_visibility_closed_until_routes_are_bound() -> None:
     features = _features()
     bundle = features.adapters()
     assert not bundle.visible(Mock(), "INVOICE_DRAFTED", UUID(int=902))
+    assert not bundle.visible(Mock(), "CONSULTATION_FINALIZED", UUID(int=903))
     assert bundle.bind is not None
     assert bundle.routes is not None
 
