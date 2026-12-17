@@ -72,8 +72,23 @@ class PostgresAppointmentRepository(AppointmentRepository):
         ).fetchone()
         return None if row is None else row_to_appointment(row)
 
+    def _lock_resources(self, appointment: Appointment) -> None:
+        """Serialize competing writes before checking the two GiST exclusion indexes."""
+        # Always take the doctor lock before the room lock, even on rescheduling.
+        for resource, identifier in (
+            ("doctor", appointment.doctor_id),
+            ("room", appointment.room_id),
+        ):
+            execute_sql(
+                self._conn,
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                (f"appointment:{appointment.clinic_id}:{resource}:{identifier}",),
+                context="appointment.lock",
+            )
+
     def add(self, appointment: Appointment) -> None:
-        """Persist a new appointment; DB exclusion constraints enforce overlap protection."""
+        """Persist a new appointment with database exclusion constraints as the final check."""
+        self._lock_resources(appointment)
         execute_sql(
             self._conn,
             "INSERT INTO clinic_app.appointment "
@@ -99,6 +114,7 @@ class PostgresAppointmentRepository(AppointmentRepository):
 
     def save(self, appointment: Appointment, *, expected_version: int) -> None:
         """Persist appointment updates atomically with optimistic concurrency check."""
+        self._lock_resources(appointment)
         cur = execute_sql(
             self._conn,
             "UPDATE clinic_app.appointment "
