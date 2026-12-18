@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import base64
-import binascii
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, time
 from typing import Any, NoReturn, Protocol
 from uuid import UUID
@@ -144,44 +144,71 @@ def execute_sql(
         raise_scheduling_db_error(exc, context=context)
 
 
-def encode_keyset_cursor(values: Sequence[str]) -> str:
-    """Encode keyset pagination values as an opaque ASCII URL-safe cursor.
+@dataclass(frozen=True)
+class KeysetCursor:
+    """Bind a continuation to the listing, its filters and the ascending SQL order."""
 
-    Args:
-        values: Ordered string components identifying the last row.
+    scope: tuple[str, ...]
+    order: tuple[str, ...]
 
-    Returns:
-        Base64url-encoded ASCII string without padding whitespace.
-    """
-    raw = json.dumps(list(values), separators=(",", ":")).encode("utf-8")
-    return base64.urlsafe_b64encode(raw).decode("ascii")
+    def encode(self, values: tuple[str, ...]) -> str:
+        """Encode the final row and query identity as a bounded URL-safe token."""
+        raw = json.dumps(
+            [self.scope, self.order, values], ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii")
 
+    def decode(self, cursor: str) -> tuple[str, ...]:
+        """Validate the query identity and keyset before passing values to SQL.
 
-def decode_keyset_cursor(cursor: str, *, expected_parts: int) -> tuple[str, ...]:
-    """Decode and validate an opaque keyset cursor.
+        Args:
+            cursor: Opaque continuation supplied by the client.
 
-    Args:
-        cursor: Cursor token from ``PageRequest.cursor``.
-        expected_parts: Exact number of keyset components expected.
+        Returns:
+            The ordered SQL keys, ending with a canonical UUID.
 
-    Returns:
-        Tuple of decoded string keyset values.
+        Raises:
+            ValidationError: If the token is malformed, obsolete or from another query.
+        """
+        try:
+            raw = base64.b64decode(cursor, altchars=b"-_", validate=True)
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, list) or len(data) != 3:
+                raise ValueError
+            scope, order, values = data
+            if scope != list(self.scope) or order != list(self.order):
+                raise ValueError
+            if not isinstance(values, list) or len(values) != len(self.order):
+                raise ValueError
+            if not all(isinstance(v, str) and v and "\x00" not in v for v in values):
+                raise ValueError
+            keys = tuple(values)
+            if str(UUID(keys[-1])) != keys[-1] or self.encode(keys) != cursor:
+                raise ValueError
+        except (ValueError, RecursionError) as exc:
+            raise ValidationError(
+                code="INVALID_VALUE", message_key="paging.cursor.invalid"
+            ) from exc
+        return keys
 
-    Raises:
-        ValidationError: If the cursor is malformed or has the wrong arity.
-    """
-    try:
-        raw = base64.urlsafe_b64decode(cursor.encode("ascii"))
-        parsed = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError, binascii.Error) as exc:
-        raise ValidationError(code="INVALID_VALUE", message_key="paging.cursor.invalid") from exc
-    if (
-        not isinstance(parsed, list)
-        or len(parsed) != expected_parts
-        or not all(isinstance(item, str) for item in parsed)
-    ):
-        raise ValidationError(code="INVALID_VALUE", message_key="paging.cursor.invalid")
-    return tuple(parsed)
+    def appointment_position(
+        self, cursor: str, start: datetime, end: datetime
+    ) -> tuple[datetime, str]:
+        """Require an aware appointment timestamp within the clinic-local day."""
+        timestamp, row_id = self.decode(cursor)
+        try:
+            position = datetime.fromisoformat(timestamp)
+            if (
+                position.tzinfo is None
+                or position.isoformat() != timestamp
+                or not start <= position < end
+            ):
+                raise ValueError
+        except (ValueError, OverflowError) as exc:
+            raise ValidationError(
+                code="INVALID_VALUE", message_key="paging.cursor.invalid"
+            ) from exc
+        return position, row_id
 
 
 def as_uuid(value: object) -> UUID:

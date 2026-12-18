@@ -350,11 +350,10 @@ class TestPostgresSchedulingRepositories:
     def test_additional_repo_and_sql_mapper_branches(self) -> None:
         """Cover get-miss, save-success, cursor branches and string/cause mappers."""
         from clinic_management.infrastructure.persistence._scheduling_sql import (
+            KeysetCursor,
             as_datetime,
             as_time,
             as_uuid,
-            decode_keyset_cursor,
-            encode_keyset_cursor,
             sqlstate_of,
         )
 
@@ -369,9 +368,10 @@ class TestPostgresSchedulingRepositories:
         assert sqlstate_of(RuntimeError("plain")) is None
 
         with pytest.raises(ValidationError):
-            decode_keyset_cursor("!!!", expected_parts=2)
+            KeysetCursor(("rooms",), ("number", "id")).decode("!!!")
         with pytest.raises(ValidationError):
-            decode_keyset_cursor(encode_keyset_cursor(("only-one",)), expected_parts=2)
+            keyset = KeysetCursor(("rooms",), ("number", "id"))
+            keyset.decode(keyset.encode(("only-one",)))
 
         db = _QueuedSqlSession()
         clinic_repo = PostgresClinicRepository(db)
@@ -414,10 +414,6 @@ class TestPostgresSchedulingRepositories:
 
     def test_appointment_repo_and_doctor_cursor_branches(self) -> None:
         """Cover appointment get/save branches and cursored doctor/schedule queries."""
-        from clinic_management.infrastructure.persistence._scheduling_sql import (
-            encode_keyset_cursor,
-        )
-
         cid, rid = uuid4(), uuid4()
         aid, pid, did = uuid4(), uuid4(), uuid4()
         db = _QueuedSqlSession()
@@ -457,31 +453,36 @@ class TestPostgresSchedulingRepositories:
         with pytest.raises(NotFoundError):
             appt_repo.list_for_doctor(cid, did, date(2026, 11, 9), PageRequest())
         db.queue(rows=[{"timezone": "UTC"}])
-        db.queue(
-            rows=[
-                {
-                    "id": aid,
-                    "patient_id": pid,
-                    "doctor_id": did,
-                    "room_id": rid,
-                    "starts_at": slot.start,
-                    "ends_at": slot.end,
-                    "status": "SCHEDULED",
-                    "version": 0,
-                }
-            ]
-        )
-        cur = encode_keyset_cursor((slot.start.isoformat(), str(aid)))
-        assert (
-            len(
-                appt_repo.list_for_doctor(
-                    cid, did, date(2026, 11, 9), PageRequest(cursor=cur)
-                ).items
-            )
-            == 1
-        )
+        first = {
+            "id": aid,
+            "patient_id": pid,
+            "doctor_id": did,
+            "room_id": rid,
+            "starts_at": slot.start,
+            "ends_at": slot.end,
+            "status": "SCHEDULED",
+            "version": 0,
+        }
+        second = {
+            **first,
+            "id": uuid4(),
+            "starts_at": slot.end,
+            "ends_at": slot.end + (slot.end - slot.start),
+        }
+        db.queue(rows=[first, second])
+        day = date(2026, 11, 9)
+        cur = appt_repo.list_for_doctor(cid, did, day, PageRequest(limit=1)).next_cursor
+        assert cur
+        db.queue(rows=[{"timezone": "UTC"}])
+        db.queue(rows=[second])
+        following = appt_repo.list_for_doctor(cid, did, day, PageRequest(cursor=cur))
+        assert following.items[0].slot.start == slot.end
+        assert following.next_cursor is None
 
         # list_doctors cursor branch
-        doc_cur = encode_keyset_cursor(("Khelifi", "Amine", str(did)))
+        doctor = {"family_name": "Khelifi", "given_name": "Amine", "specialty": "General"}
+        db.queue(rows=[{**doctor, "id": did}, {**doctor, "id": uuid4()}])
+        doc_cur = resources.list_doctors(cid, PageRequest(limit=1)).next_cursor
+        assert doc_cur
         db.queue(rows=[])
         assert resources.list_doctors(cid, PageRequest(cursor=doc_cur)).items == ()
