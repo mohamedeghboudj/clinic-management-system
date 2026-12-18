@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from clinic_management.application.contracts.paging import PageRequest
 from clinic_management.domain.facilities.clinic import Clinic
 from clinic_management.domain.facilities.enums import RoomType
 from clinic_management.domain.facilities.opening_hours import OpeningHours, OpeningPeriod
@@ -24,7 +25,7 @@ from clinic_management.domain.facilities.room import Room
 from clinic_management.domain.scheduling.appointment import Appointment
 from clinic_management.domain.scheduling.enums import AppointmentStatus
 from clinic_management.domain.shared.contact import ContactInfo
-from clinic_management.domain.shared.errors import ConcurrencyError, ConflictError
+from clinic_management.domain.shared.errors import ConcurrencyError, ConflictError, ValidationError
 from clinic_management.domain.shared.time_slot import TimeSlot
 from clinic_management.infrastructure.persistence._scheduling_sql import SqlSession
 from clinic_management.infrastructure.persistence.facilities_repo import (
@@ -33,6 +34,7 @@ from clinic_management.infrastructure.persistence.facilities_repo import (
 )
 from clinic_management.infrastructure.persistence.scheduling_repo import (
     PostgresAppointmentRepository,
+    PostgresSchedulingResources,
 )
 
 pytestmark = pytest.mark.integration
@@ -191,6 +193,33 @@ def _race_two_inserts(
     return outcomes, created
 
 
+def _verify_pagination(conn: SqlSession, clinic_id: UUID, doctor_id: UUID, day: date) -> None:
+    """Resume each live query and reject a room cursor on the schedule endpoint."""
+    first = PageRequest(limit=1)
+    rooms = PostgresRoomRepository(conn)
+    room_page = rooms.list_active(clinic_id, first)
+    assert room_page.next_cursor
+    after_room = PageRequest(cursor=room_page.next_cursor)
+    assert rooms.list_active(clinic_id, after_room).items[0].id != room_page.items[0].id
+
+    resources = PostgresSchedulingResources(conn)
+    doctors = resources.list_doctors(clinic_id, first)
+    assert doctors.next_cursor
+    after_doctor = PageRequest(cursor=doctors.next_cursor)
+    assert resources.list_doctors(clinic_id, after_doctor).items[0].id != doctors.items[0].id
+
+    appointments = PostgresAppointmentRepository(conn)
+    with pytest.raises(ValidationError) as invalid:
+        appointments.list_for_doctor(clinic_id, doctor_id, day, after_room)
+    assert invalid.value.message_key == "paging.cursor.invalid"
+    schedule = appointments.list_for_doctor(clinic_id, doctor_id, day, first)
+    assert schedule.next_cursor
+    following = appointments.list_for_doctor(
+        clinic_id, doctor_id, day, PageRequest(cursor=schedule.next_cursor)
+    )
+    assert following.items[0].appointment_id != schedule.items[0].appointment_id
+
+
 def _verify_release_adjacent_and_stale(
     url: str,
     *,
@@ -237,6 +266,7 @@ def _verify_release_adjacent_and_stale(
         )
         repo.add(adj)
         conn_verify.commit()
+        _verify_pagination(conn_verify, clinic_id, doctor_id, slot_1.start.date())
 
         with pytest.raises(ConcurrencyError) as stale_exc:
             repo.save(winner, expected_version=0)

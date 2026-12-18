@@ -20,10 +20,9 @@ from clinic_management.domain.shared.errors import (
 )
 from clinic_management.domain.shared.time_slot import TimeSlot
 from clinic_management.infrastructure.persistence._scheduling_sql import (
+    KeysetCursor,
     SqlSession,
     as_uuid,
-    decode_keyset_cursor,
-    encode_keyset_cursor,
     execute_sql,
     row_to_appointment,
     row_to_appointment_summary,
@@ -210,6 +209,16 @@ class PostgresAppointmentRepository(AppointmentRepository):
         if clinic_row is None:
             raise NotFoundError(code="NOT_FOUND", message_key="clinic.not_found")
         day_start, day_end = _clinic_day_bounds_utc(day, str(clinic_row["timezone"]))
+        keyset = KeysetCursor(
+            (
+                "appointments",
+                str(clinic_id),
+                str(doctor_id),
+                day.isoformat(),
+                str(clinic_row["timezone"]),
+            ),
+            ("starts_at", "id"),
+        )
         if page.cursor is None:
             rows = execute_sql(
                 self._conn,
@@ -223,8 +232,7 @@ class PostgresAppointmentRepository(AppointmentRepository):
                 context="appointment.list_for_doctor",
             ).fetchall()
         else:
-            last_start_iso, last_id_str = decode_keyset_cursor(page.cursor, expected_parts=2)
-            last_start = datetime.fromisoformat(last_start_iso)
+            last_start, last_id_str = keyset.appointment_position(page.cursor, day_start, day_end)
             rows = execute_sql(
                 self._conn,
                 "SELECT id, patient_id, doctor_id, room_id, "
@@ -240,7 +248,7 @@ class PostgresAppointmentRepository(AppointmentRepository):
         has_more = len(rows) > limit
         items = tuple(row_to_appointment_summary(r) for r in rows[:limit])
         next_cursor = (
-            encode_keyset_cursor((items[-1].slot.start.isoformat(), str(items[-1].appointment_id)))
+            keyset.encode((items[-1].slot.start.isoformat(), str(items[-1].appointment_id)))
             if has_more and items
             else None
         )
@@ -260,6 +268,9 @@ class PostgresSchedulingResources(SchedulingResourcesReader):
 
     def list_doctors(self, clinic_id: UUID, page: PageRequest) -> Page[BookingResource]:
         """Return a stable keyset-paginated list of active clinic doctors."""
+        keyset = KeysetCursor(
+            ("active_doctors", str(clinic_id)), ("family_name", "given_name", "id")
+        )
         limit = page.limit
         if page.cursor is None:
             rows = execute_sql(
@@ -274,7 +285,7 @@ class PostgresSchedulingResources(SchedulingResourcesReader):
                 context="scheduling.list_doctors",
             ).fetchall()
         else:
-            last_family, last_given, last_id = decode_keyset_cursor(page.cursor, expected_parts=3)
+            last_family, last_given, last_id = keyset.decode(page.cursor)
             rows = execute_sql(
                 self._conn,
                 "SELECT d.id, p.given_name, p.family_name, d.specialty "
@@ -297,7 +308,7 @@ class PostgresSchedulingResources(SchedulingResourcesReader):
             for r in slice_rows
         )
         next_cursor = (
-            encode_keyset_cursor(
+            keyset.encode(
                 (
                     str(slice_rows[-1]["family_name"]),
                     str(slice_rows[-1]["given_name"]),

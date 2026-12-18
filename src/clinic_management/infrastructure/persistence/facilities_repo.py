@@ -10,9 +10,8 @@ from clinic_management.domain.facilities.clinic import Clinic
 from clinic_management.domain.facilities.room import Room
 from clinic_management.domain.shared.errors import ConcurrencyError, NotFoundError
 from clinic_management.infrastructure.persistence._scheduling_sql import (
+    KeysetCursor,
     SqlSession,
-    decode_keyset_cursor,
-    encode_keyset_cursor,
     execute_sql,
     row_to_clinic,
     row_to_room,
@@ -181,6 +180,7 @@ class PostgresRoomRepository(RoomRepository):
 
     def list_active(self, clinic_id: UUID, page: PageRequest) -> Page[Room]:
         """Return a stable keyset-paginated page of active rooms for ``clinic_id``."""
+        keyset = KeysetCursor(("active_rooms", str(clinic_id)), ("number", "id"))
         limit = page.limit
         if page.cursor is None:
             rows = execute_sql(
@@ -193,7 +193,7 @@ class PostgresRoomRepository(RoomRepository):
                 context="room.list_active",
             ).fetchall()
         else:
-            last_number, last_id_str = decode_keyset_cursor(page.cursor, expected_parts=2)
+            last_number, last_id_str = keyset.decode(page.cursor)
             rows = execute_sql(
                 self._conn,
                 "SELECT clinic_id, id, number, kind, capacity, status, status_reason, version "
@@ -207,9 +207,7 @@ class PostgresRoomRepository(RoomRepository):
         has_more = len(rows) > limit
         items = tuple(row_to_room(r) for r in rows[:limit])
         next_cursor = (
-            encode_keyset_cursor((items[-1].number, str(items[-1].id)))
-            if has_more and items
-            else None
+            keyset.encode((items[-1].number, str(items[-1].id))) if has_more and items else None
         )
         return Page(items=items, next_cursor=next_cursor)
 
