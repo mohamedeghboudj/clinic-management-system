@@ -1,6 +1,6 @@
 """Actor-scoped receipt storage and serialized command replay."""
 
-import json
+from datetime import UTC
 from hashlib import sha256
 from hmac import compare_digest
 from uuid import UUID
@@ -28,20 +28,6 @@ _RESULT_TYPES = {
 }
 
 
-def command_digest(
-    operation: str, target: str, version: int | None, body: dict[str, object]
-) -> bytes:
-    """Hash normalized wire fields after validation, independent of JSON object ordering."""
-    canonical = json.dumps(
-        [operation, target, version, body],
-        sort_keys=True,
-        ensure_ascii=False,
-        allow_nan=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return sha256(canonical).digest()
-
-
 def receipt_from(row: DictRow) -> CommandReceipt:
     """Decode the metadata-only acknowledgment from a PostgreSQL row."""
     return CommandReceipt(
@@ -49,7 +35,7 @@ def receipt_from(row: DictRow) -> CommandReceipt:
         operation=row["operation"],
         resource_id=row["result_id"],
         resource_version=row["result_version"],
-        committed_at=row["committed_at"],
+        committed_at=row["committed_at"].astimezone(UTC),
     )
 
 
