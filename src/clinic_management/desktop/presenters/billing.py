@@ -22,6 +22,8 @@ class InvoicePresentation:
     outstanding: str
     settlement: str
     version: int
+    patient_id: str
+    due_on: str | None
 
 
 class BillingPresenter:
@@ -53,6 +55,8 @@ class BillingPresenter:
             outstanding=format_money(balance.outstanding, locale),
             settlement=balance.settlement.value,
             version=summary.version,
+            patient_id=str(summary.patient_id),
+            due_on=summary.due_on.isoformat() if summary.due_on else None,
         )
 
     def recovery_message(self, result: RecoveryResult) -> str:

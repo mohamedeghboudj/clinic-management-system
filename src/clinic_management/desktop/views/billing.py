@@ -7,9 +7,11 @@ from datetime import date
 from enum import StrEnum
 from uuid import UUID
 
+from clinic_management.application.contracts.billing import InvoiceSummary
 from clinic_management.desktop.clients.billing import BillingClient, RecoveryResult, RecoveryState
 from clinic_management.desktop.presenters.billing import BillingPresenter, InvoicePresentation
-from clinic_management.domain.shared.errors import DependencyUnavailableError
+from clinic_management.domain.billing.balance import BalanceSummary
+from clinic_management.domain.shared.errors import DependencyUnavailableError, ValidationError
 
 
 class BillingViewState(StrEnum):
@@ -48,6 +50,29 @@ class BillingView:
         """Return the latest immutable view model."""
         return self._model
 
+    async def read(self, invoice_id: UUID, *, locale: str = "en_US") -> InvoicePresentation:
+        """Fetch and format both authorized projections without changing view state."""
+        summary = await self._client.summary(invoice_id)
+        balance = await self._client.balance(invoice_id)
+        return self.present(invoice_id, summary, balance, locale=locale)
+
+    def present(
+        self,
+        invoice_id: UUID,
+        summary: InvoiceSummary,
+        balance: BalanceSummary,
+        *,
+        locale: str,
+    ) -> InvoicePresentation:
+        """Format a consistent pair of server projections for the requested invoice."""
+        if summary.invoice_id != invoice_id or balance.invoice_id != invoice_id:
+            raise ValidationError(code="INVALID_VALUE", message_key="api.response.invalid")
+        if summary.total != balance.total or summary.outstanding != balance.outstanding:
+            raise DependencyUnavailableError(
+                code="DEPENDENCY_UNAVAILABLE", message_key="invoice.projections.changed"
+            )
+        return self._presenter.present(summary, balance, locale=locale)
+
     async def load(self, invoice_id: UUID, *, locale: str = "en_US") -> BillingViewModel:
         """Load an authorized invoice summary and balance for the screen."""
         if self._model.pending_payment_key and self._model.invoice_id != invoice_id:
@@ -58,8 +83,7 @@ class BillingView:
             pending_payment_key=self._model.pending_payment_key,
         )
         try:
-            summary = await self._client.summary(invoice_id)
-            balance = await self._client.balance(invoice_id)
+            presentation = await self.read(invoice_id, locale=locale)
         except Exception as exc:  # noqa: BLE001 -- view exposes only a safe key
             self._model = BillingViewModel(
                 state=BillingViewState.ERROR,
@@ -71,7 +95,7 @@ class BillingView:
             self._model = BillingViewModel(
                 state=BillingViewState.READY,
                 invoice_id=invoice_id,
-                presentation=self._presenter.present(summary, balance, locale=locale),
+                presentation=presentation,
                 pending_payment_key=self._model.pending_payment_key,
             )
         return self._model
