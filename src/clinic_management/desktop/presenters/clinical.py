@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from typing import Protocol
 from uuid import UUID
 
@@ -18,7 +19,12 @@ from clinic_management.application.contracts.visit import (
 from clinic_management.desktop.clients.clinical import ClinicalApiClient
 from clinic_management.domain.clinical.enums import ConsultationStatus
 from clinic_management.domain.clinical.prescription import PrescriptionItem
-from clinic_management.domain.shared.errors import ClinicError, ConflictError
+from clinic_management.domain.shared.errors import (
+    AuthenticationError,
+    ClinicError,
+    ConflictError,
+    PermissionDeniedError,
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -26,13 +32,19 @@ class ClinicalViewState:
     """Immutable view snapshot rendered by the clinical desktop screen."""
 
     patient_id: UUID | None = None
+    appointment_id: UUID | None = None
     consultation: ConsultationView | None = None
     local_note: str = ""
     prescription_items: tuple[PrescriptionItem, ...] = ()
     history: Page[ClinicalEntrySummary] | None = None
     entry_history: EntryHistory | None = None
     services: tuple[ServiceSnapshot, ...] = ()
+    selected_service_ids: tuple[UUID, ...] = ()
     stale_conflict: bool = False
+    loading: bool = False
+    dirty: bool = False
+    last_refreshed_at: datetime | None = None
+    server_note_snapshot: str | None = None
     status_key: str | None = None
     error_code: str | None = None
     last_receipt: CommandReceipt | None = None
@@ -70,15 +82,61 @@ class ClinicalPresenter:
         return next_state
 
     def _record_error(self, exc: ClinicError, *, stale: bool = False) -> ClinicalViewState:
-        """Surface safe domain error code and message key without logging clinical text."""
+        """Surface safe domain error code and message key; wipe data on access denial."""
+        if isinstance(exc, PermissionDeniedError | AuthenticationError):
+            fallback = (
+                "UNAUTHENTICATED" if isinstance(exc, AuthenticationError) else "PERMISSION_DENIED"
+            )
+            return self._emit(
+                ClinicalViewState(
+                    status_key=exc.message_key,
+                    error_code=exc.code or fallback,
+                )
+            )
         return self._emit(
             replace(
                 self.state,
                 stale_conflict=stale,
+                loading=False,
                 error_code=exc.code,
                 status_key=exc.message_key,
             )
         )
+
+    def reset_context(
+        self,
+        *,
+        patient_id: UUID | None = None,
+        appointment_id: UUID | None = None,
+        status_key: str | None = None,
+        error_code: str | None = None,
+    ) -> ClinicalViewState:
+        """Clear clinical content and private history when switching context or signing out."""
+        return self._emit(
+            ClinicalViewState(
+                patient_id=patient_id,
+                appointment_id=appointment_id,
+                status_key=status_key,
+                error_code=error_code,
+            )
+        )
+
+    def mark_dirty(self, note: str) -> ClinicalViewState:
+        """Record unsaved local note changes without mutating server consultation state."""
+        return self._emit(
+            replace(
+                self.state,
+                local_note=note,
+                dirty=True,
+                error_code=None,
+                status_key="clinical.ui.draft_modified",
+            )
+        )
+
+    def set_selected_services(self, service_ids: tuple[UUID, ...]) -> ClinicalViewState:
+        """Store unique ordered service identifiers selected for billing handoff."""
+        unique = tuple(dict.fromkeys(service_ids))
+        return self._emit(replace(self.state, selected_service_ids=unique))
 
     async def start_consultation(
         self, appointment_id: UUID, note: str, *, patient_id: UUID | None = None
@@ -91,9 +149,14 @@ class ClinicalPresenter:
                 replace(
                     self.state,
                     patient_id=patient_id if patient_id is not None else self.state.patient_id,
+                    appointment_id=appointment_id,
                     consultation=view,
                     local_note=view.note,
                     stale_conflict=False,
+                    loading=False,
+                    dirty=False,
+                    last_refreshed_at=datetime.now(UTC),
+                    server_note_snapshot=None,
                     error_code=None,
                     status_key="clinical.ui.consultation_started",
                     last_receipt=receipt,
@@ -109,11 +172,34 @@ class ClinicalPresenter:
             return self._emit(
                 replace(
                     self.state,
+                    appointment_id=view.appointment_id,
                     consultation=view,
                     local_note=view.note,
                     stale_conflict=False,
+                    loading=False,
+                    dirty=False,
+                    last_refreshed_at=datetime.now(UTC),
+                    server_note_snapshot=None,
                     error_code=None,
                     status_key="clinical.ui.consultation_loaded",
+                )
+            )
+        except ClinicError as exc:
+            return self._record_error(exc)
+
+    async def inspect_server_conflict(self) -> ClinicalViewState:
+        """Fetch latest server note for comparison while preserving unsaved local draft."""
+        current = self.state.consultation
+        if current is None:
+            return self.state
+        try:
+            server_view = await self.client.get_consultation(current.consultation_id)
+            return self._emit(
+                replace(
+                    self.state,
+                    server_note_snapshot=server_view.note,
+                    last_refreshed_at=datetime.now(UTC),
+                    loading=False,
                 )
             )
         except ClinicError as exc:
@@ -133,6 +219,10 @@ class ClinicalPresenter:
                     consultation=refreshed,
                     local_note=refreshed.note,
                     stale_conflict=False,
+                    loading=False,
+                    dirty=False,
+                    last_refreshed_at=datetime.now(UTC),
+                    server_note_snapshot=None,
                     error_code=None,
                     status_key="clinical.ui.note_saved",
                     last_receipt=receipt,
@@ -144,6 +234,8 @@ class ClinicalPresenter:
                     self.state,
                     local_note=note,
                     stale_conflict=True,
+                    loading=False,
+                    dirty=True,
                     error_code=exc.code,
                     status_key="clinical.ui.stale_reload_required",
                 )
@@ -173,6 +265,10 @@ class ClinicalPresenter:
                     local_note=refreshed.note,
                     history=history,
                     stale_conflict=False,
+                    loading=False,
+                    dirty=False,
+                    last_refreshed_at=datetime.now(UTC),
+                    server_note_snapshot=None,
                     error_code=None,
                     status_key="clinical.ui.consultation_finalized",
                     last_receipt=receipt,
@@ -296,7 +392,9 @@ class ClinicalPresenter:
         """Refetch visible clinical data after WebSocket reconnect or relevant commit hint."""
         if hint is None:
             if self.state.consultation is not None:
-                await self.load_consultation(self.state.consultation.consultation_id)
+                await self._refresh_consultation_preserving_draft(
+                    self.state.consultation.consultation_id
+                )
             if self.state.patient_id is not None:
                 await self.load_patient_history(self.state.patient_id)
             if self.state.entry_history is not None:
@@ -306,10 +404,43 @@ class ClinicalPresenter:
             self.state.consultation is not None
             and hint.entity_id == self.state.consultation.consultation_id
         ):
-            await self.load_consultation(self.state.consultation.consultation_id)
+            await self._refresh_consultation_preserving_draft(
+                self.state.consultation.consultation_id
+            )
         if self.state.patient_id is not None and hint.event_type in {
             "CONSULTATION_FINALIZED",
             "PRESCRIPTION_ISSUED",
         }:
             await self.load_patient_history(self.state.patient_id)
         return self.state
+
+    async def _refresh_consultation_preserving_draft(
+        self, consultation_id: UUID
+    ) -> ClinicalViewState:
+        """Refetch consultation without overwriting unsaved local draft text."""
+        if not self.state.dirty:
+            return await self.load_consultation(consultation_id)
+        try:
+            remote = await self.client.get_consultation(consultation_id)
+        except ClinicError as exc:
+            return self._record_error(exc)
+        current = self.state.consultation
+        if current is None or remote.version == current.version:
+            return self._emit(
+                replace(
+                    self.state,
+                    last_refreshed_at=datetime.now(UTC),
+                    loading=False,
+                )
+            )
+        return self._emit(
+            replace(
+                self.state,
+                stale_conflict=True,
+                server_note_snapshot=remote.note,
+                last_refreshed_at=datetime.now(UTC),
+                loading=False,
+                error_code="STALE_VERSION",
+                status_key="clinical.ui.stale_reload_required",
+            )
+        )
