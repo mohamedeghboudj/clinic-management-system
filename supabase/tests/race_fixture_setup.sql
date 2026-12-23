@@ -13,7 +13,8 @@ BEGIN
         VALUES(actor,human,'platform-test-'||tenant,true,1);
     INSERT INTO membership(clinic_id,id,account_id,active) VALUES(tenant,gen_random_uuid(),actor,true);
     INSERT INTO patient(clinic_id,id,person_id,patient_number) VALUES(tenant,patient_id,human,'fixture');
-    INSERT INTO invoice(clinic_id,id,patient_id,currency,status) VALUES(tenant,bill,patient_id,'DZD','ISSUED');
+    INSERT INTO invoice(clinic_id,id,patient_id,currency,status,number,issued_at,due_on)
+        VALUES(tenant,bill,patient_id,'DZD','ISSUED','fixture-'||bill,now(),CURRENT_DATE+1);
     INSERT INTO invoice_line(clinic_id,id,invoice_id,position,description,quantity,unit_price,discount_amount,tax_rate)
         VALUES(tenant,gen_random_uuid(),bill,0,'Synthetic visit',1,1000,0,0);
 END
