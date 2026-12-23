@@ -15,7 +15,8 @@ patient input or credential-bearing driver text.
 | INVALID_TRANSITION | InvalidTransitionError: prohibited lifecycle move. |
 | ACCESS_DENIED | PermissionDeniedError: clinic/action/record scope denied. |
 | PAYMENT_EXCEEDS_BALANCE | ValidationError: allocation exceeds unpaid invoice debt. |
-| IDEMPOTENCY_KEY_REUSED | ConflictError: same command key with a different payload. |
+| COMMAND_CONFLICT | ConflictError: same command key with a different operation or payload. |
+| IDEMPOTENCY_KEY_REUSED | ConflictError: historical alias for same command key with a different payload. |
 | DUPLICATE_EFFECT | ConflictError: duplicate event/audit identifier in the fake transaction. |
 | DEPENDENCY_UNAVAILABLE | DependencyUnavailableError: required service unreachable. |
 | PERSISTENCE_FAILURE | PersistenceError: storage failed; technical cause stays chained. |
