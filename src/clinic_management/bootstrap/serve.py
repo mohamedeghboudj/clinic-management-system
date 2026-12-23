@@ -4,32 +4,20 @@ import argparse
 import logging
 import os
 import ssl
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping
 from datetime import datetime
 from importlib import import_module
 from uuid import UUID
 
 from aiohttp import web
 
-from clinic_management.api.platform import Resolver
-from clinic_management.application.gateway import Visible
+from clinic_management.bootstrap.adapters import FeatureAdapters as FeatureAdapters
 from clinic_management.bootstrap.platform import build_app
 from clinic_management.config.server import load_server_settings
 from clinic_management.domain.access.principal import Principal
 from clinic_management.domain.shared.errors import DependencyUnavailableError
 from clinic_management.infrastructure.persistence.postgres import database
-from clinic_management.infrastructure.persistence.transaction import Bind, PostgresTransactions
-
-
-@dataclass(frozen=True)
-class FeatureAdapters:
-    """Peer-provided factories receive the same scoped transaction for every workflow."""
-
-    bind: Bind
-    identity: Resolver
-    visible: Visible
-    routes: Callable[[PostgresTransactions], Iterable[web.RouteDef]]
+from clinic_management.infrastructure.persistence.transaction import PostgresTransactions
 
 
 class PendingIdentity:
