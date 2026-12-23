@@ -23,6 +23,7 @@ from clinic_management.domain.shared.errors import (
     AuthenticationError,
     ClinicError,
     ConflictError,
+    NotFoundError,
     PermissionDeniedError,
 )
 
@@ -83,14 +84,24 @@ class ClinicalPresenter:
 
     def _record_error(self, exc: ClinicError, *, stale: bool = False) -> ClinicalViewState:
         """Surface safe domain error code and message key; wipe data on access denial."""
-        if isinstance(exc, PermissionDeniedError | AuthenticationError):
-            fallback = (
-                "UNAUTHENTICATED" if isinstance(exc, AuthenticationError) else "PERMISSION_DENIED"
+        if isinstance(exc, AuthenticationError):
+            return self._emit(
+                ClinicalViewState(
+                    status_key=exc.message_key,
+                    error_code="UNAUTHENTICATED",
+                )
+            )
+        if isinstance(exc, PermissionDeniedError | NotFoundError):
+            default_code = "NOT_FOUND" if isinstance(exc, NotFoundError) else "PERMISSION_DENIED"
+            code = (
+                default_code
+                if isinstance(exc, NotFoundError) and exc.code in {None, "", "REQUEST_FAILED"}
+                else (exc.code or default_code)
             )
             return self._emit(
                 ClinicalViewState(
                     status_key=exc.message_key,
-                    error_code=exc.code or fallback,
+                    error_code=code,
                 )
             )
         return self._emit(

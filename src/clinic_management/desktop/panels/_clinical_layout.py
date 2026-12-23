@@ -156,10 +156,10 @@ class ClinicalWidgets:
         selected_history_id: UUID | None,
     ) -> None:
         """Enable or disable write controls per authorization, state and pending flag."""
-        denied = state.error_code in {"ACCESS_DENIED", "PERMISSION_DENIED", "UNAUTHENTICATED"}
+        blocked = bool(state.error_code) and not state.stale_conflict
         can_start = (
             enabled
-            and not denied
+            and not blocked
             and state.consultation is None
             and state.appointment_id is not None
             and state.patient_id is not None
@@ -203,18 +203,22 @@ class ClinicalWidgets:
             self.services_list.insert("end", format_service_line(svc))
         return vis_hist, vis_svcs
 
-    def clear_all(self, closed_state: ClinicalViewState) -> None:
-        """Wipe all sensitive buffers and reset form controls on close."""
-        self.view_frame.render(closed_state)
+    def clear_forms(self) -> None:
+        """Clear transient correction, prescription and conflict form inputs."""
         self.view_frame.reason_var.set("")
         self.view_frame.replacement_text.delete(0, "end")
         self.clear_rx_form()
-        self.filter_var.set("")
-        self.history_list.delete(0, "end")
-        self.services_list.delete(0, "end")
         self.conflict_snapshot.configure(state="normal")
         self.conflict_snapshot.delete("1.0", "end")
         self.conflict_snapshot.configure(state="disabled")
+
+    def clear_all(self, closed_state: ClinicalViewState) -> None:
+        """Wipe all sensitive buffers and reset form controls on close or switch."""
+        self.view_frame.render(closed_state)
+        self.clear_forms()
+        self.filter_var.set("")
+        self.history_list.delete(0, "end")
+        self.services_list.delete(0, "end")
 
     def validate_start_note(self, note: str) -> None:
         """Ensure initial consultation note is present or focus editor."""

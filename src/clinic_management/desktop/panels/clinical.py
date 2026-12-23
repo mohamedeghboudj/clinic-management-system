@@ -11,6 +11,7 @@ from clinic_management.application.contracts.clinical import ClinicalEntrySummar
 from clinic_management.application.contracts.visit import ChangeHint, ServiceSnapshot
 from clinic_management.desktop.clients.clinical import ClinicalApiClient
 from clinic_management.desktop.panels._clinical_helpers import (
+    DENIED_OR_UNAVAILABLE_CODES,
     ConfirmCallback,
     EpochGuardedViewPort,
     HostLike,
@@ -50,6 +51,7 @@ class ClinicalPanel:
         self._confirm = confirm or default_confirm
         self._shown_once = False
         self._command_in_flight = False
+        self._session_expired = False
         self._tracker = PanelJobTracker()
         self._visible_history: tuple[ClinicalEntrySummary, ...] = ()
         self._visible_services: tuple[ServiceSnapshot, ...] = ()
@@ -131,11 +133,8 @@ class ClinicalPanel:
                 self._presenter.set_selected_services(value.service_ids)
             return
         if self._shown_once and not same_patient and current.dirty and value.patient_id is not None:
-            discard = self._confirm(
-                "Discard unsaved draft?",
-                "Switching patient will discard unsaved clinical note edits. Continue?",
-            )
-            if not discard:
+            msg = "Switching patient will discard unsaved clinical note edits. Continue?"
+            if not self._confirm("Discard unsaved draft?", msg):
                 return
         self._shown_once = True
         self._cancel_all_jobs()
@@ -146,6 +145,7 @@ class ClinicalPanel:
             appointment_id=value.appointment_id,
             status_key="clinical.ui.loading" if value.patient_id else "clinical.ui.idle",
         )
+        self.widgets.clear_all(self._presenter.state)
         self._presenter.set_selected_services(value.service_ids)
         if value.patient_id is None:
             return
@@ -185,6 +185,7 @@ class ClinicalPanel:
             appointment_id=appointment_id,
             status_key="clinical.ui.appointment_ready",
         )
+        self.widgets.clear_all(self._presenter.state)
         self.widgets.set_status("[Refreshing…] Loading patient history and services", "info")
         self._submit_read(lambda: self._load_patient_lists(patient_id))
 
@@ -200,9 +201,7 @@ class ClinicalPanel:
         appt_id = self._presenter.state.appointment_id
         patient_id = self._presenter.state.patient_id
         if appt_id is None or patient_id is None:
-            self.widgets.set_status(
-                "[! Error] Select a patient and checked-in appointment", "error"
-            )
+            self.widgets.set_status("[! Error] Select patient & checked-in appointment", "error")
             return
         try:
             self.widgets.validate_start_note(note)
@@ -266,11 +265,13 @@ class ClinicalPanel:
         if cons is None or cons.status is not ConsultationStatus.DRAFT:
             return
         current_text = self.view_frame.note_text.get("1.0", "end-1c")
-        if current_text != self._presenter.state.local_note and not self._presenter.state.dirty:
+        if current_text != self._presenter.state.local_note:
+            was_dirty = self._presenter.state.dirty
             self._presenter.state = replace(
                 self._presenter.state, local_note=current_text, dirty=True
             )
-            self._refresh_chrome()
+            if not was_dirty:
+                self._refresh_chrome()
 
     def _add_rx_item(self) -> None:
         """Validate prescription builder fields and append an ordered item."""
@@ -338,11 +339,8 @@ class ClinicalPanel:
         if not reason.strip() or not replacement_content.strip():
             self.widgets.set_status("[! Error] Provide both correction reason and text", "error")
             return
-        ok = self._confirm(
-            "Add Correction",
-            "Append immutable correction while preserving original clinical entry?",
-        )
-        if ok:
+        msg = "Append immutable correction while preserving original clinical entry?"
+        if self._confirm("Add Correction", msg):
             self._run_write(
                 "[Saving…] Appending correction",
                 lambda: self._presenter.append_amendment(target_id, reason, replacement_content),
@@ -447,12 +445,18 @@ class ClinicalPanel:
         """Update Tk widgets on the main thread when epoch and visit are still current."""
         if self.closed or self.host.session.epoch != expected_epoch or expected_epoch != self.epoch:
             return
-        denied = {"ACCESS_DENIED", "CLINICAL_ACCESS_DENIED", "PERMISSION_DENIED", "UNAUTHENTICATED"}
-        if self.visit_token != expected_visit and state.error_code not in denied:
+        if (
+            self.visit_token != expected_visit
+            and state.error_code not in DENIED_OR_UNAVAILABLE_CODES
+        ):
             return
-        if state.error_code == "UNAUTHENTICATED":
+        if state.error_code == "UNAUTHENTICATED" and not self._session_expired:
+            self._session_expired = True
             self.host.expire()
-        self.widgets.render_preserving_cursor(state)
+        if state.error_code in DENIED_OR_UNAVAILABLE_CODES:
+            self.widgets.clear_all(state)
+        else:
+            self.widgets.render_preserving_cursor(state)
         self._refresh_chrome()
         self._apply_filters()
 

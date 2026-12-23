@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys
 import tkinter as tk
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -167,10 +166,12 @@ class PrescriptionFormValues:
 
 def is_high_contrast_windows() -> bool:
     """Detect Windows high-contrast display mode without failing off-Windows."""
-    if sys.platform != "win32":
+    import ctypes
+
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
         return False
     try:
-        import ctypes
 
         class _HighContrast(ctypes.Structure):
             """Win32 HIGHCONTRASTW subset."""
@@ -183,10 +184,7 @@ def is_high_contrast_windows() -> bool:
 
         hc = _HighContrast()
         hc.cbSize = ctypes.sizeof(_HighContrast)
-        user32 = getattr(ctypes, "windll", None)
-        if user32 is None:
-            return False
-        ok = bool(user32.user32.SystemParametersInfoW(0x0042, hc.cbSize, ctypes.byref(hc), 0))
+        ok = bool(windll.user32.SystemParametersInfoW(0x0042, hc.cbSize, ctypes.byref(hc), 0))
         return ok and bool(hc.dwFlags & 0x00000001)
     except OSError:
         return False
@@ -232,15 +230,23 @@ def status_style_name(kind: StatusKind) -> str:
     }[kind]
 
 
-def describe_clinical_state(state: ClinicalViewState) -> StatusDisplay:
-    """Derive single text+symbol status summary from ``ClinicalViewState``."""
-    denied_codes = {
+DENIED_OR_UNAVAILABLE_CODES = frozenset(
+    {
         "ACCESS_DENIED",
         "CLINICAL_ACCESS_DENIED",
         "PERMISSION_DENIED",
         "UNAUTHENTICATED",
+        "NOT_FOUND",
     }
-    if state.error_code in denied_codes or state.status_key == "access.permission_denied":
+)
+
+
+def describe_clinical_state(state: ClinicalViewState) -> StatusDisplay:
+    """Derive single text+symbol status summary from ``ClinicalViewState``."""
+    if (
+        state.error_code in DENIED_OR_UNAVAILABLE_CODES
+        or state.status_key == "access.permission_denied"
+    ):
         code_label = state.error_code or state.status_key
         return StatusDisplay(text=f"[Denied] Access refused ({code_label})", kind="error")
     if state.stale_conflict:
