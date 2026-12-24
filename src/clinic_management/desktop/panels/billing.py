@@ -22,7 +22,15 @@ from clinic_management.desktop.panels._cashier_command import (
     resolve,
     valid_draft_references,
 )
-from clinic_management.desktop.panels._cashier_form import CashierForm, invoice_actions, payable
+from clinic_management.desktop.panels._cashier_form import (
+    ISSUED_VERSION,
+    UNKNOWN,
+    CashierControls,
+    CashierForm,
+    ledger_review_message,
+    payable,
+    payment_held,
+)
 from clinic_management.desktop.presenters.billing import BillingPresenter, InvoicePresentation
 from clinic_management.desktop.views.billing import BillingView, BillingViewModel, BillingViewState
 from clinic_management.domain.billing.enums import InvoiceStatus, PaymentMethod
@@ -36,8 +44,6 @@ if TYPE_CHECKING:
     )
 
 _EMPTY = "Select a visit with services to bill, or open a known invoice reference."
-_UNKNOWN = "Outcome unknown. The command may have committed. Check its original status."
-_PAYMENT_UNKNOWN = "Payment outcome unknown. The charge may already exist. Check payment status."
 _DENIED = "Billing details are unavailable for this selection."
 _RELOAD = "Could not load current billing details. Refresh to try again."
 
@@ -64,6 +70,7 @@ class CashierPanel:
         self._pending: CashierCommand | None = None
         self._command_selection: Selection | None = None
         self._receipts: dict[UUID, list[str]] = {}
+        self._reviewed_payment_version: int | None = None
         self._job: object | None = None
         self._cancel: Callable[[], None] | None = None
         self._refresh_queued: bool | None = None
@@ -80,6 +87,7 @@ class CashierPanel:
         self._stop_job()
         self._selection = value
         self._denied = False
+        self._reviewed_payment_version = None
         self._form.clear_inputs()
         self._form.inputs["invoice"].set(str(value.invoice_id or ""))
         self._message = _EMPTY
@@ -103,9 +111,12 @@ class CashierPanel:
         elif invoice_id is not None:
             self._load()
 
-    def draft(self, value: Selection) -> None:
+    def draft(self, value: Selection | None = None) -> None:
         """Submit the selected visit references without client-supplied prices."""
-        if not self._ready_to_write() or value != self._selection or value.invoice_id is not None:
+        value = self._selection if value is None else value
+        if value is None or value != self._selection or value.invoice_id is not None:
+            return
+        if not self._ready_to_write():
             return
         patient, consultation = value.patient_id, value.consultation_id
         services = value.service_ids
@@ -134,7 +145,11 @@ class CashierPanel:
     def pay(self, amount: Decimal, method: str) -> None:
         """Confirm the exact amount and capture a new payment intent once."""
         invoice = self._writable_invoice(InvoiceStatus.ISSUED)
-        if invoice is None or not payable(invoice):
+        if (
+            invoice is None
+            or not payable(invoice)
+            or payment_held(invoice, self._reviewed_payment_version)
+        ):
             return
         try:
             value = amount_text(amount)
@@ -142,9 +157,21 @@ class CashierPanel:
         except ValueError:
             self.notice("Enter a positive DZD amount and select a supported method.")
             return
-        if not self._confirm("Confirm payment", f"Record a payment of {value} DZD?", invoice):
+        intent = "a separate new payment" if invoice.version > ISSUED_VERSION else "a payment"
+        if not self._confirm("Confirm payment", f"Record {intent} of {value} DZD?", invoice):
             return
         self._send(CashierCommand.pay(self._client, invoice, value, method))
+
+    def confirm_ledger_review(self) -> None:
+        """Require a cashier to verify prior activity in the approved ledger before paying."""
+        invoice = self._writable_invoice(InvoiceStatus.ISSUED)
+        if invoice is None or not payment_held(invoice, self._reviewed_payment_version):
+            return
+        if not self._confirm("Confirm ledger review", ledger_review_message(invoice), invoice):
+            return
+        self._reviewed_payment_version = invoice.version
+        self._form.inputs["amount"].set("")
+        self.notice("Ledger review confirmed. Enter and confirm a separate new payment if due.")
 
     def reverse(self, payment_id: UUID, amount: Decimal, reason: str) -> None:
         """Confirm a reversal against a receipt known to belong to this invoice."""
@@ -152,7 +179,9 @@ class CashierPanel:
         if invoice is None:
             return
         invoice_id = UUID(invoice.invoice_id)
-        if str(payment_id) not in self._receipts.get(invoice_id, ()) or not reason.strip():
+        reference = str(payment_id)
+        reason = reason.strip()
+        if not reason or not self._selected_receipt(invoice_id, reference):
             self.notice("Select a payment receipt for this invoice and enter a reason.")
             return
         try:
@@ -160,9 +189,18 @@ class CashierPanel:
         except ValueError as error:
             self.notice(str(error))
             return
-        if not self._confirm("Confirm reversal", f"Reverse {value} DZD?", invoice):
+        if not self._confirm(
+            "Confirm reversal",
+            f"Reverse {value} DZD?\n\nReceipt {reference}\nReason: {reason}",
+            invoice,
+        ) or not self._selected_receipt(invoice_id, reference):
             return
-        self._send(CashierCommand.reverse(self._client, invoice, payment_id, value, reason.strip()))
+        self._send(CashierCommand.reverse(self._client, invoice, payment_id, value, reason))
+
+    def _selected_receipt(self, invoice_id: UUID, reference: str) -> bool:
+        """Check the active receipt choice against the receipts known for this invoice."""
+        receipts = self._receipts.get(invoice_id, ())
+        return reference in receipts and self._form.inputs["receipt"].get() == reference
 
     def recover(self) -> None:
         """Check the retained key without submitting any replacement write."""
@@ -187,11 +225,8 @@ class CashierPanel:
     def render(self, model: BillingViewModel) -> None:
         """Render a safe projection with actions derived from the current state."""
         command = self._pending
-        pending_key = (
-            command.key
-            if command and command.operation == "pay" and self._matching_command()
-            else None
-        )
+        matching = self._matching_command()
+        pending_key = command.key if command and command.operation == "pay" and matching else None
         self._model = replace(model, pending_payment_key=pending_key)
         value = self._selection
         invoice = model.presentation
@@ -203,12 +238,21 @@ class CashierPanel:
                 ", ".join(map(str, value.service_ids)),
             )
         receipts = tuple(self._receipts.get(UUID(invoice.invoice_id), ())) if invoice else ()
+        controls = CashierControls(
+            closed=self._closed,
+            busy=self._job is not None,
+            denied=self._denied,
+            pending=command.operation if command else None,
+            matching=matching,
+            held=invoice is not None and payment_held(invoice, self._reviewed_payment_version),
+            can_draft=value is not None and value.invoice_id is None,
+        )
         self._form.render(
             invoice,
             references=references,
             receipts=receipts,
-            enabled=self._enabled(invoice, receipts),
-            message=self._display_message(),
+            enabled=controls.enabled(invoice, receipts),
+            message=controls.status(self._message),
         )
 
     def close(self) -> None:
@@ -221,6 +265,7 @@ class CashierPanel:
         self._command_selection = None
         self._selection = None
         self._receipts.clear()
+        self._reviewed_payment_version = None
         self._message = ""
         self._form.clear_inputs()
         self.render(BillingViewModel(BillingViewState.ERROR))
@@ -231,7 +276,7 @@ class CashierPanel:
         if self._closed:
             return False
         session = self._host.session
-        if session is None or (session.epoch, session.principal) != self._scope:
+        if (session.epoch, session.principal) != self._scope:
             self.close()
             return False
         return True
@@ -342,8 +387,11 @@ class CashierPanel:
         invoice_id = UUID(invoice.invoice_id)
         if command.operation == "pay":
             self._receipts.setdefault(invoice_id, []).append(str(receipt.resource_id))
+            self._reviewed_payment_version = receipt.resource_version
             self._form.inputs["amount"].set("")
         elif command.operation == "reverse":
+            if self._reviewed_payment_version == command.version:
+                self._reviewed_payment_version = receipt.resource_version
             self._form.inputs["reversal"].set("")
             self._form.inputs["reason"].set("")
         elif command.operation == "draft":
@@ -383,10 +431,11 @@ class CashierPanel:
     def _deny(self) -> None:
         """Remove details and receipt choices when access can no longer be confirmed."""
         self._denied = True
+        self._reviewed_payment_version = None
         if self._selection is not None and self._selection.invoice_id is not None:
             self._receipts.pop(self._selection.invoice_id, None)
         self._form.clear_inputs()
-        self._message = f"{_DENIED} {_UNKNOWN}" if self._pending else _DENIED
+        self._message = f"{_DENIED} {UNKNOWN}" if self._pending else _DENIED
         self.render(BillingViewModel(BillingViewState.ERROR))
 
     def _unknown(self) -> None:
@@ -428,42 +477,9 @@ class CashierPanel:
             accepted = self._form.confirm(title, text)
         finally:
             self._confirming = False
-        return (
-            accepted
-            and self._ready_to_write()
-            and selection == self._selection
-            and self._model.presentation is invoice
-        )
-
-    def _display_message(self) -> str:
-        """Give denial, active work and unresolved writes distinct status text."""
-        if self._closed or self._denied:
-            return self._message
-        if self._job is not None:
-            return "Working…"
-        if self._pending is None:
-            return self._message
-        if not self._matching_command():
-            return "Return to the original invoice or visit to reconcile the pending command."
-        return _PAYMENT_UNKNOWN if self._pending.operation == "pay" else _UNKNOWN
-
-    def _enabled(self, invoice: InvoicePresentation | None, receipts: tuple[str, ...]) -> set[str]:
-        """Expose actions for the current invoice and command state."""
-        if self._closed:
-            return set()
-        actions = {"open"}
-        if self._job is not None:
-            return actions
-        actions.add("refresh")
-        if self._pending is not None:
-            return actions | {"recover"} if self._matching_command() else actions
-        if self._denied:
-            return actions
-        if invoice is not None:
-            return actions | invoice_actions(invoice, receipts)
-        if self._selection is not None and self._selection.invoice_id is None:
-            actions.add("draft")
-        return actions
+        if not accepted or not self._ready_to_write() or selection != self._selection:
+            return False
+        return self._model.presentation is invoice
 
     def notice(self, message: str) -> None:
         """Keep form input while showing a safe correction or instruction."""
@@ -480,18 +496,4 @@ class CashierPanel:
         if invoice_id == value.invoice_id:
             self.refresh(None)
         else:
-            self._host.select(
-                replace(
-                    value,
-                    patient_id=None,
-                    appointment_id=None,
-                    consultation_id=None,
-                    service_ids=(),
-                    invoice_id=invoice_id,
-                )
-            )
-
-    def draft_current(self) -> None:
-        """Draft from the current host selection after a cashier action."""
-        if self._selection is not None:
-            self.draft(self._selection)
+            self._host.select(type(value)(invoice_id=invoice_id))

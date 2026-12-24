@@ -5,17 +5,19 @@ from __future__ import annotations
 import asyncio
 import json
 import tkinter as tk
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from importlib.util import find_spec
 from threading import get_ident
 from types import SimpleNamespace, TracebackType
-from typing import Self, cast
+from typing import TYPE_CHECKING, Self, cast
 from urllib.parse import urlsplit
 from uuid import UUID
 
 import pytest
-from aiohttp import ClientConnectionError, ClientSession
+from aiohttp import ClientConnectionError, ClientResponseError, ClientSession
 
 from clinic_management.api.billing import ApiResponse, BillingApi
 from clinic_management.application.billing.visibility import BillingVisibility
@@ -28,38 +30,71 @@ from clinic_management.desktop.panels import _cashier_form
 from clinic_management.desktop.panels.billing import CashierPanel, mount
 from clinic_management.domain.access.enums import Permission
 from clinic_management.domain.access.principal import Principal
-from clinic_management.domain.shared.errors import NotFoundError
+from clinic_management.domain.shared.errors import (
+    AuthenticationError,
+    NotFoundError,
+    PermissionDeniedError,
+)
 from tests.support.billing_fixtures import CLINIC_ID, CONSULTATION_ID, FIXED_TIME, PATIENT_ID, money
 from tests.support.billing_workflow import WorkflowFactory, WorkflowState
 from tests.support.clock import FrozenClock
 from tests.support.ids import SequenceIdGenerator
 from tests.unit.application.test_billing_workflow import policy, principal
 
+if TYPE_CHECKING:
+    from clinic_management.desktop.contracts import (  # type: ignore[import-not-found, unused-ignore]
+        Jobs as DesktopJobs,
+    )
+
 SERVICES = (UUID(int=40), UUID(int=41))
 DUE = "2027-01-20"
 
 
-@dataclass(frozen=True, slots=True)
-class Selection:
-    """Test double for M1's documented selection values."""
+if TYPE_CHECKING or find_spec("clinic_management.desktop.contracts") is not None:
+    from clinic_management.desktop.contracts import (  # type: ignore[import-not-found, unused-ignore]
+        ActiveSession,
+    )
+    from clinic_management.desktop.contracts import (
+        Selection as Selection,
+    )
+else:
+    # Standalone #71 still needs its test doubles until the shared types land.
+    @dataclass(frozen=True, slots=True)
+    class Selection:
+        """Supply the standalone test selection while the shell dependency is absent."""
 
-    patient_id: UUID | None = None
-    appointment_id: UUID | None = None
-    consultation_id: UUID | None = None
-    service_ids: tuple[UUID, ...] = ()
-    invoice_id: UUID | None = None
+        patient_id: UUID | None = None
+        appointment_id: UUID | None = None
+        consultation_id: UUID | None = None
+        service_ids: tuple[UUID, ...] = ()
+        invoice_id: UUID | None = None
+
+    @dataclass(frozen=True, slots=True)
+    class ActiveSession:
+        """Supply the standalone test login while the shell dependency is absent."""
+
+        principal: Principal
+        client: VisitClient
+        epoch: int
 
 
 VISIT = Selection(patient_id=PATIENT_ID, consultation_id=CONSULTATION_ID, service_ids=SERVICES)
 
 
-@dataclass(frozen=True, slots=True)
-class Session:
-    """Test double for one authenticated host epoch."""
+def Session(principal: Principal, client: VisitClient, epoch: int = 1) -> ActiveSession:
+    """Keep the independent suite's session factory with a default synthetic epoch."""
+    return ActiveSession(principal, client, epoch)
 
-    principal: Principal
-    client: VisitClient
-    epoch: int = 1
+
+def _safe_worker_code(error: BaseException) -> str:
+    """Match the runtime's safe worker error categories."""
+    if isinstance(error, PermissionDeniedError):
+        return "ACCESS_DENIED"
+    if isinstance(error, AuthenticationError) or (
+        isinstance(error, ClientResponseError) and error.status in (401, 403)
+    ):
+        return "UNAUTHENTICATED"
+    return "UNAVAILABLE"
 
 
 @dataclass
@@ -80,7 +115,12 @@ class Jobs:
     def __init__(self) -> None:
         """Initialize an empty queue belonging to the test UI thread."""
         self.waiting: list[Job] = []
+        self.posted: deque[Callable[[], None]] = deque()
         self.ui_thread = get_ident()
+
+    def post(self, callback: Callable[[], None]) -> None:
+        """Queue a callback for delivery on the owning UI thread."""
+        self.posted.append(callback)
 
     def submit[T](
         self,
@@ -99,8 +139,9 @@ class Jobs:
             """Wait for the synthetic worker, leaving completion on the UI thread."""
             with ThreadPoolExecutor(max_workers=1) as worker:
                 task = worker.submit(asyncio.run, execute())
-                if task.exception() is not None:
-                    return lambda: failed("safe.worker.error")
+                if error := task.exception():
+                    code = _safe_worker_code(error)
+                    return lambda: failed(code)
                 value = task.result()
                 return lambda: done(value)
 
@@ -111,22 +152,53 @@ class Jobs:
     def drain(self) -> None:
         """Deliver queued completions on the thread that owns the fake GUI."""
         assert get_ident() == self.ui_thread
-        while self.waiting:
-            job = self.waiting.pop(0)
-            if not job.cancelled:
-                job.run()()
+        while self.posted or self.waiting:
+            if self.posted:
+                self.posted.popleft()()
+            else:
+                self.complete()
+
+    def complete(self) -> None:
+        """Run one worker task and queue delivery subject to cancellation."""
+        job = self.waiting.pop(0)
+        if not job.cancelled:
+            deliver = job.run()
+            self.post(lambda: None if job.cancelled else deliver())
+
+
+class _HostAdapter:
+    """Expose the active session and public jobs port over the test controls."""
+
+    def __init__(self, fake: Host, session: ActiveSession) -> None:
+        """Bind the adapter to one synthetic login."""
+        self._fake = fake
+        self.session = session
+        self.jobs: DesktopJobs = fake.jobs
+
+    def current(self) -> Selection:
+        """Read the test host's current immutable selection."""
+        return self._fake.current()
+
+    def select(self, value: Selection) -> None:
+        """Publish the new selection through the test host."""
+        self._fake.select(value)
+
+    def expire(self) -> None:
+        """Close the synthetic session through the test host."""
+        self._fake.expire()
 
 
 class Host:
     """Hold one replaceable selection and manage the test panel lifecycle."""
 
-    def __init__(self, session: Session, selection: Selection) -> None:
+    def __init__(self, session: ActiveSession, selection: Selection) -> None:
         """Initialize a synthetic active user and deterministic jobs."""
-        self.session: Session | None = session
         self.jobs = Jobs()
+        self.adapter = _HostAdapter(self, session)
         self.selected = selection
         self.panel: CashierPanel | None = None
         self.expirations = 0
+        self.signed_out = False
 
     def current(self) -> Selection:
         """Return the current immutable selection."""
@@ -134,7 +206,7 @@ class Host:
 
     def select(self, value: Selection) -> None:
         """Propagate a real selection change to the mounted cashier."""
-        if value != self.selected:
+        if not self.signed_out and value != self.selected:
             self.selected = value
             if self.panel is not None:
                 self.panel.show(value)
@@ -146,11 +218,12 @@ class Host:
 
     def sign_out(self) -> None:
         """Forget the session and selection and close the mounted panel."""
-        self.session = None
+        self.signed_out = True
         self.selected = Selection()
         panel, self.panel = self.panel, None
         if panel is not None:
             panel.close()
+        self.jobs.posted.clear()
 
 
 class Catalogue:
@@ -329,6 +402,9 @@ class Widget:
     def grid(self, **_: object) -> None:
         """Accept a grid placement."""
 
+    def grid_remove(self) -> None:
+        """Accept temporary removal from the form's grid."""
+
     def columnconfigure(self, _column: int, **_: object) -> None:
         """Accept grid resize configuration."""
 
@@ -368,6 +444,6 @@ def fake_widgets(patch: pytest.MonkeyPatch) -> tk.Misc:
 
 def mount_cashier(parent: tk.Misc, host: Host) -> CashierPanel:
     """Mount the production entry point and connect test-local notifications."""
-    panel = cast("CashierPanel", mount(parent, host))
+    panel = cast("CashierPanel", mount(parent, host.adapter))
     host.panel = panel
     return panel
