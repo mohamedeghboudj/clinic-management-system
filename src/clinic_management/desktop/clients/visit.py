@@ -63,6 +63,7 @@ class VisitClient:
 
         payload = None if body is None else json.dumps(body, allow_nan=False).encode()
         params = dict(query or {})
+        reconciling = False
 
         async def send(stable: UUID | None) -> dict[str, object]:
             """Issue the immutable original command with its original version and key."""
@@ -77,6 +78,8 @@ class VisitClient:
 
         async def lookup(stable: UUID) -> dict[str, object] | None:
             """Reconcile only the original actor's visible receipt before replay."""
+            nonlocal reconciling
+            reconciling = True
             try:
                 return await self._exchange(
                     "GET", "/commands/" + str(stable), self.headers(), {}, None
@@ -84,12 +87,17 @@ class VisitClient:
             except NotFoundError:
                 return None
 
-        return await self.retry.run(
-            send,
-            deadline=monotonic() + self.settings.request_timeout_seconds,
-            key=key,
-            status=lookup if key else None,
-        )
+        try:
+            return await self.retry.run(
+                send,
+                deadline=monotonic() + self.settings.request_timeout_seconds,
+                key=key,
+                status=lookup if key else None,
+            )
+        except (PermissionDeniedError, NotFoundError) as exc:
+            if reconciling:
+                raise type(exc)(code=exc.code, message_key="command.outcome.denied") from exc
+            raise
 
     async def _exchange(
         self,
@@ -117,7 +125,7 @@ class VisitClient:
                 allow_redirects=False,
                 timeout=ClientTimeout(total=self.settings.request_timeout_seconds),
             ) as response:
-                if response.status == 503:
+                if response.status == 408 or response.status >= 500:
                     raise DependencyUnavailableError(
                         code="DEPENDENCY_UNAVAILABLE", message_key="api.busy"
                     )

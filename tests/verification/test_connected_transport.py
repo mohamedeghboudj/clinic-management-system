@@ -221,3 +221,53 @@ def test_event_reconnect_exhaustion() -> None:
                 await client.subscribe(Mock(), Mock())
 
     asyncio.run(verify())
+
+
+@pytest.mark.parametrize("status", [408, 502, 503])
+def test_nonbilling_transport_follows_shared_retry_rules(status: int) -> None:
+    """Bound non-billing reads and writes and stop replay when status access is denied."""
+
+    async def verify() -> None:
+        """Drive real HTTP requests to synthetic patient and command routes."""
+        requests: list[tuple[str, str, str | None]] = []
+        key = uuid4()
+
+        async def reply(request: web.Request) -> web.Response:
+            """Return transient patient failures and deny an authorized receipt lookup."""
+            requests.append((request.method, request.path, request.headers.get("Idempotency-Key")))
+            if request.path.startswith(PREFIX + "/commands/"):
+                return web.Response(status=403)
+            return web.Response(status=status)
+
+        app = web.Application()
+        app.router.add_route("*", PREFIX + "/patients", reply)
+        app.router.add_get(PREFIX + "/commands/{key}", reply)
+        async with TestServer(app) as server, ClientSession() as session:
+            client = VisitClient(
+                DesktopSettings(
+                    api_base_url=str(server.make_url(PREFIX)),
+                    request_timeout_seconds=2,
+                    locale="en",
+                    allow_insecure_localhost=True,
+                ),
+                session,
+                lambda: "synthetic",
+                uuid4(),
+                RetryPolicy(max_attempts=2, base_delay_seconds=0.001),
+            )
+            with pytest.raises(DependencyUnavailableError) as exhausted:
+                await client.request("GET", "/patients")
+            assert exhausted.value.message_key == "transport.retry.exhausted"
+            with pytest.raises(ValueError, match="command key"):
+                await client.request("POST", "/patients")
+            with pytest.raises(PermissionDeniedError) as denied:
+                await client.request("POST", "/patients", key=key)
+            assert denied.value.message_key == "command.outcome.denied"
+        assert requests == [
+            ("GET", PREFIX + "/patients", None),
+            ("GET", PREFIX + "/patients", None),
+            ("POST", PREFIX + "/patients", str(key)),
+            ("GET", PREFIX + f"/commands/{key}", None),
+        ]
+
+    asyncio.run(verify())
