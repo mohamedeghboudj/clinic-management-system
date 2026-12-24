@@ -27,14 +27,15 @@ from clinic_management.infrastructure.persistence.transaction import PostgresTra
 def fixture(db: Database, clinic: UUID) -> tuple[Principal, UUID]:
     """Require the unique synthetic tenant and obtain its generated identifiers."""
     with db.session(clinic) as conn:
-        row = conn.execute(
+        rows = conn.execute(
             "SELECT m.id,m.account_id,i.id AS bill FROM clinic_app.clinic c "
             "JOIN clinic_app.membership m ON m.clinic_id=c.id "
             "JOIN clinic_app.invoice i ON i.clinic_id=c.id "
             "WHERE c.id=%s AND c.name=%s AND i.number='fixture-' || i.id::text",
             (clinic, "platform-test-" + str(clinic)),
-        ).fetchone()
-        assert row
+        ).fetchall()
+        assert len(rows) == 1, "Expected exactly one platform race invoice"
+        row = rows[0]
         return Principal(
             account_id=row["account_id"],
             clinic_id=clinic,

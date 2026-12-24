@@ -1,0 +1,20 @@
+-- Small development databases only. For populated deployments plan concurrent builds.
+SET LOCAL lock_timeout = '3s';
+CREATE INDEX amendment_clinic_id_author_id_idx ON clinic_app.amendment (clinic_id, author_id);
+CREATE INDEX audit_entry_clinic_id_actor_id_idx ON clinic_app.audit_entry (clinic_id, actor_id);
+CREATE INDEX clinical_entry_clinic_id_author_id_idx ON clinic_app.clinical_entry (clinic_id, author_id);
+CREATE INDEX doctor_exception_clinic_id_doctor_id_idx ON clinic_app.doctor_exception (clinic_id, doctor_id);
+CREATE INDEX invoice_line_clinic_id_source_consultation_id_idx ON clinic_app.invoice_line (clinic_id, source_consultation_id);
+CREATE INDEX invoice_line_clinic_id_source_service_id_idx ON clinic_app.invoice_line (clinic_id, source_service_id);
+CREATE INDEX membership_account_id_idx ON clinic_app.membership (account_id);
+CREATE INDEX membership_clinic_id_patient_id_idx ON clinic_app.membership (clinic_id, patient_id);
+CREATE INDEX membership_clinic_id_staff_id_idx ON clinic_app.membership (clinic_id, staff_id);
+CREATE INDEX membership_role_role_idx ON clinic_app.membership_role (role);
+CREATE INDEX outbox_event_clinic_id_actor_id_idx ON clinic_app.outbox_event (clinic_id, actor_id);
+CREATE INDEX prescription_clinic_id_consultation_id_idx ON clinic_app.prescription (clinic_id, consultation_id);
+CREATE INDEX prescription_clinic_id_standalone_doctor_id_idx ON clinic_app.prescription (clinic_id, standalone_doctor_id);
+CREATE INDEX prescription_clinic_id_standalone_patient_id_idx ON clinic_app.prescription (clinic_id, standalone_patient_id);
+CREATE INDEX role_grant_permission_idx ON clinic_app.role_grant (permission);
+CREATE INDEX role_grant_role_idx ON clinic_app.role_grant (role);
+CREATE INDEX room_exception_clinic_id_room_id_idx ON clinic_app.room_exception (clinic_id, room_id);
+CREATE INDEX staff_person_id_idx ON clinic_app.staff (person_id);

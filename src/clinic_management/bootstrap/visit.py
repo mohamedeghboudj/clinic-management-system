@@ -16,8 +16,8 @@ from clinic_management.api.scheduling_routes import HttpRequest, SchedulingHTTP,
 from clinic_management.application.people import PatientService
 from clinic_management.application.ports.visit_transaction import VisitTransaction
 from clinic_management.application.scheduling.service import BookingService, SchedulingTransaction
+from clinic_management.bootstrap.adapters import FeatureAdapters
 from clinic_management.bootstrap.connected_features import ConnectedFeatures
-from clinic_management.bootstrap.serve import FeatureAdapters
 from clinic_management.config.server import load_server_settings
 from clinic_management.domain.access.enums import Permission
 from clinic_management.domain.access.policy import AccessPolicy, ResourceContext
