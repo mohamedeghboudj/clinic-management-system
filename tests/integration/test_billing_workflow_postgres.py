@@ -89,7 +89,7 @@ class Fixture:
             connection.execute(
                 "INSERT INTO clinic_app.invoice (clinic_id,id,patient_id,currency,status,"
                 "number,issued_at,due_on) VALUES (%s,%s,%s,'DZD','ISSUED',%s,now(),CURRENT_DATE+1)",
-                (clinic_id, invoice_id, self.patient_id, f"fixture-{invoice_id}"),
+                (clinic_id, invoice_id, self.patient_id, f"workflow-{invoice_id}"),
             )
             connection.execute(
                 "INSERT INTO clinic_app.invoice_line (clinic_id,id,invoice_id,position,"

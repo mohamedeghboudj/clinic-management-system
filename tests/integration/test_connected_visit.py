@@ -34,11 +34,12 @@ def _staff(clinic: UUID, person: UUID, staff: UUID, actor: UUID, service: UUID |
     """Provision only synthetic permissions in a unique clinic on a throwaway test DB."""
     with psycopg.connect(os.environ["TEST_DATABASE_URL"]) as conn:
         conn.execute("SET LOCAL search_path=clinic_app,pg_catalog")
-        conn.execute("INSERT INTO auth.users(id) VALUES(%s)", (actor,))
+        if not os.getenv("CLINIC_TEST_SUBJECTS"):
+            conn.execute("INSERT INTO auth.users(id) VALUES(%s)", (actor,))
         conn.execute(
             "INSERT INTO account(id,person_id,username,enabled,auth_version) "
             "VALUES(%s,%s,%s,true,1)",
-            (actor, person, f"test-{actor}"),
+            (actor, person, f"test-{clinic}-{actor}"),
         )
         member = uuid4()
         conn.execute(
@@ -109,8 +110,13 @@ def _cleanup(clinic: UUID, actor: UUID, office: UUID) -> None:
                 sql.SQL("DELETE FROM {} WHERE clinic_id=%s").format(sql.Identifier(table)),
                 (clinic,),
             )
-        conn.execute("DELETE FROM account WHERE id IN (%s,%s)", (actor, office))
-        conn.execute("DELETE FROM auth.users WHERE id IN (%s,%s)", (actor, office))
+        for subject in (actor, office):
+            conn.execute(
+                "DELETE FROM account WHERE id=%s AND username=%s",
+                (subject, f"test-{clinic}-{subject}"),
+            )
+        if not os.getenv("CLINIC_TEST_SUBJECTS"):
+            conn.execute("DELETE FROM auth.users WHERE id IN (%s,%s)", (actor, office))
         for row in people:
             conn.execute("DELETE FROM person WHERE id=%s", row)
 
@@ -242,6 +248,11 @@ def test_connected_visit() -> None:
     url = os.environ["TEST_DATABASE_URL"]
     clinic, actor, service = uuid4(), uuid4(), uuid4()
     office = uuid4()
+    if subjects := os.getenv("CLINIC_TEST_SUBJECTS"):
+        # Managed Auth can supply two unused test subjects without granting Auth DML.
+        actor, office = (UUID(value.strip()) for value in subjects.split(","))
+        if actor == office:
+            raise ValueError("Provide distinct doctor and office subjects")
     rooms, doctors, staff = (uuid4(), uuid4()), (uuid4(), uuid4()), (uuid4(), uuid4())
     persons = uuid4(), uuid4(), uuid4()
     conn = _connect(url)
