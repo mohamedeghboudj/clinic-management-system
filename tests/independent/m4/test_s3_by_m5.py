@@ -359,7 +359,10 @@ def test_patient_switch_clears_unsubmitted_clinical_forms(api: Api, tk_root: tk.
         assert opened_entry is not None
         panel.view_frame.reason_var.set("Old patient correction reason")
         panel.view_frame.replacement_text.insert(0, "Old patient proposed correction")
+        for field, variable in panel.widgets.rx_vars.items():
+            variable.set(f"Old patient {field}")
         panel.widgets.rx_vars["name"].set("Old patient unsubmitted prescription")
+        panel.widgets.filter_var.set("Old patient filter text")
 
         _show(panel, host, Selection(SECOND_PATIENT, SECOND_PATIENT_APPOINTMENT))
         assert panel.state.entry_history is None
@@ -369,6 +372,9 @@ def test_patient_switch_clears_unsubmitted_clinical_forms(api: Api, tk_root: tk.
             panel.view_frame.replacement_text.get(),
             panel.widgets.rx_vars["name"].get(),
         ) == ("", "", "")
+        assert not any(variable.get() for variable in panel.widgets.rx_vars.values())
+        assert panel.widgets.filter_var.get() == ""
+        assert panel.view_frame.corrections_text.get("1.0", "end-1c") == "No entry selected."
 
 
 def test_expired_http_session_clears_note_and_notifies_host(api: Api, tk_root: tk.Tk) -> None:

@@ -188,3 +188,106 @@ Sprint 3 · M5 independent verification of M4 clinical records (#68)
 > Local acceptance failed on old form values after patient switch, loss of the latest unsaved edit on reconnect, missing host expiration on HTTP 401 and an enabled editor after a cross-clinic 404. The failing assertions are included for retesting. See the independent report for commands, quality checks and the M1-operated restore checklist.
 >
 > Shared-shell wiring, the authenticated hosted workflow, isolated PostgreSQL integration and restore comparison remain pending. The PR targets the M4 feature branch for independent review.
+
+---
+
+## Second independent verification · 24 December 2026
+
+**Local acceptance verdict — FAIL.** The four original failing assertions now pass. Follow-up cases found draft loss, clinical content restored after expiration, and editable clinical form controls after an access denial. M4 is not ready for the next integration stage within the verified local scope.
+
+### Verified revision and environment
+
+| Item | Evidence |
+| --- | --- |
+| Previous M4 revision under test | `147111a5ee326843fef8eae05514fad3ac4a49bc` |
+| Previous independent verification baseline | `fbc82c74193666b2c2cc4aaeb46de673a877b575` |
+| Current M4 revision under test | `a7992f119546f804225111223df33a5b78108b7a` |
+| Checkout | `C:\Ayyoub\clinic-management-system-s3-m4-verify`, branch `test/s3-m5-verify-m4`, clean at intake. HEAD exactly matched the locally fetched `origin/feature/s3-clinical-desktop`. Its latest reflog entry recorded a fast-forward fetch on 24 December at 22:42:51 +0100. The local verification branch was seven commits ahead of its own upstream. |
+| Runtime | Conda `cms` Python 3.14.10, pytest 9.2.0 and real Win32 Tk 8.6.13. `clinic_management` and `clinic_management.desktop.panels.clinical` imported from this worktree's `src`. Tests used a structural host, real loopback HTTP and synthetic in-memory data. |
+| Independent assertion integrity | The diff from `fbc82c7` through the tested HEAD was empty for the independent M4 directory and this report. M4 did not remove, skip, or change any independent assertion or fixture. The required mypy settings in `pyproject.toml` were also unchanged. |
+
+M4's `5b6144d38f00310336b9e0c6cfbf3b5c3a1979db` added widget resets on encounter changes, per-edit draft capture, typed authentication normalization and unavailable-context handling. It replaced the platform-constant branch in Windows high-contrast detection with an optional `ctypes.windll` lookup. The final head refactored panel actions and dispatch, added encounter validation, refined stale-job and widget cleanup, and expanded author-side regression coverage. The intervening main merge brought the lock and CodeQL updates.
+
+### Acceptance findings
+
+| Original defect | Verdict | Expected behavior | Observed behavior |
+| --- | --- | --- | --- |
+| 1. Patient-switch privacy | **PASS** | Clear old context and all private forms. Discard old reads and callbacks. | The selected history entry, correction reason and replacement, all eight prescription inputs, filter and old note cleared. The corrections pane returned to its empty state. Old queued responses were suppressed on patient and appointment changes. The held HTTP read was cancelled on switching patients. |
+| 2. Reconnect and unsaved edits | **FAIL — callback timing** | Keep the newest draft through repeated read-only refreshes. Reload and save require explicit actions. | Three successive refreshes returned only successful GETs and preserved the current draft and store snapshot. Explicit Reload restored the stored original, and explicit Save emitted one successful PATCH and advanced the version to 1. An edit made after the refresh response completed was overwritten in the Tk editor by the queued callback. |
+| 3. Session expiration | **FAIL — delayed successful read** | Notify the host once, clear private content and prevent any earlier response from restoring it. | Two actual HTTP 401 responses cleared the view and notified the test host exactly once. A previously authorized HTTP 200 response then restored the original note while the panel remained mounted at the same session epoch. Repeated close succeeded and cleared state. |
+| 4. Cross-clinic access denial | **FAIL — incomplete form lockout** | Show a safe denied state, clear private fields and disable clinical editing and unauthorized actions. | The response was HTTP 404 with safe metadata. The note, history and form values were empty. The note editor and Start, Save, Finalize, Issue Prescription and Append Amendment buttons were disabled. Invoking the disabled submit buttons generated no request, and the store was unchanged. The Add Item button, all eight prescription entry widgets and the correction replacement input remained enabled. |
+
+#### Remaining defects and reproduction
+
+Run these cases from the verification checkout with `cms` and the local Tcl/Tk paths described above. Each test uses synthetic records and real Tk widgets.
+
+1. **A queued refresh can overwrite the newest draft.** Open a saved draft, type a local change and request refresh. Let the HTTP job complete while its Tk render is queued. Type a newer change and then deliver that callback. The editor shows the earlier text even though the presenter cached the newer text. The render path applies the captured snapshot after validating the visit. [Regression test](../../../tests/independent/m4/test_s3_reverification.py#L64) · [Panel dispatch](../../../src/clinic_management/desktop/panels/_clinical_dispatch.py#L466)
+2. **An approved read can restore private content after expiration.** Open a draft and hold a Reload's successful response after the server computes it. Expire the synthetic session and let two subsequent Reloads return 401. Confirm both private-state clearing and a single host notification, then release the held response. It restores the clinical note. The test host records expiration while retaining the panel and epoch, so this demonstrates panel behavior during that interval. Actual shell sign-out timing remains unverified. [Regression test](../../../tests/independent/m4/test_s3_reverification.py#L79) · [Panel dispatch](../../../src/clinic_management/desktop/panels/_clinical_dispatch.py#L466)
+3. **Cross-clinic denial leaves local clinical controls active.** Select a synthetic consultation using a doctor from another clinic. After the 404, observe the denied banner and disabled note and submit controls. The prescription fields, Add Item and correction replacement field remain active. The request trace shows only the denied GET, so the finding concerns the desktop lockout. [Regression test](../../../tests/independent/m4/test_s3_reverification.py#L123) · [Clinical layout](../../../src/clinic_management/desktop/panels/_clinical_layout.py#L146)
+
+### Verification coverage and scope
+
+The original independent suite exercised assigned-doctor access, deliberate creation, read-only selection and refresh, the two-session stale-write conflict, Compare, Reload, explicit Save, finalized record immutability, append-only history, secretary and unassigned-doctor denials, cross-clinic isolation, context switching, cancellation, stale epoch handling, sign-out, repeated closure, and service and prescription relationships. The new cases add repeated refresh, the queued-render race, two actual 401s with a held successful response, and full form lockout checks.
+
+### Test and coverage results
+
+| Run | Result |
+| --- | --- |
+| Original `python -m pytest tests/independent/m4 -v -rs` before test additions | **42 passed**, no skips or warnings, 6.97 s. This includes all 18 historical Sprint 3 cases and all four previous red assertions. |
+| Focused rerun with follow-up cases and CI pins | **43 passed, 3 failed**, no skips, two pytest cache warnings, 9.36 s. The repeated-refresh case passed. The three failures are listed above. |
+| Full `python -m pytest --cov --cov-report=json -rs` in the original Conda environment | **1,058 passed, 3 failed, 7 skipped**, one Tk cleanup warning, 50.18 s. |
+| Full rerun with CI pins | **1,058 passed, 3 failed, 7 skipped**, one Tk cleanup warning and two pytest cache warnings, 59.63 s. All failures match the focused suite. |
+| Coverage from the pinned full run | **96.69% combined**, with **97.53% statements** (9,417/9,655) and **92.86% branches** (1,989/2,142). The global 80% gate and the per-module gate passed. |
+
+The pinned run used a worktree-local overlay with psycopg and psycopg-binary 3.3.10, Pylint 4.2.0, Astroid 4.4.1 and types-PyYAML 6.0.12.20261206 from the current hash-locked requirements. It left the shared Conda environment and dependency files intact. The initial `pip check` detected that Conda still had psycopg 3.3.9. The overlay resolved the mismatch. The sandbox could not read some downloaded package files, so the successful pinned checks ran with approved local execution. The cache warnings concerned writes under the existing `.pytest_cache`.
+
+| M4 desktop module | Branches covered |
+| --- | ---: |
+| `panels/clinical.py` | 73/80 (91.25%) |
+| `panels/_clinical_actions.py` | 43/52 (82.69%) |
+| `panels/_clinical_dispatch.py` | 79/86 (91.86%) |
+| `panels/_clinical_helpers.py` | 35/38 (92.11%) |
+| `panels/_clinical_layout.py` | 24/30 (80.00%) |
+| `presenters/clinical.py` | 35/40 (87.50%) |
+
+### Quality gates
+
+| Command | Result |
+| --- | --- |
+| `python -m ruff check src tests scripts` | Pass, 0.51 s. |
+| `python -m ruff format --check src tests scripts` | Pass, 336 files, 0.34 s. |
+| `python -m mypy` | Pass, 332 files, 29.34 s with the pinned environment and a fresh cache. |
+| `python -m mypy --platform linux` | Pass, 332 files, 40.04 s with the pinned environment and a fresh cache. This checks Linux platform inference from Windows. |
+| `python -m scripts.check_source` | Pass, zero source violations, 3.95 s. |
+| `python -m scripts.check_secrets` | Pass, zero candidates, 44.71 s. |
+| `python -m pylint --persistent=no src tests scripts` | Pass, 10.00/10 with Pylint 4.2.0, 30.59 s. |
+| `python -m deptry .` | Pass, 191 files scanned, 1.37 s. |
+| `python -m pip check` | Initial Conda check failed on the psycopg pin. Pass with the overlay, 2.57 s. |
+| `python -m pytest --cov --cov-report=json -rs` | Fail on the three acceptance cases above, 59.63 s with pins. |
+| `python -m scripts.check_coverage` | Pass, 0.38 s after the pinned full run. |
+| `git diff --check` and whitespace check of the new test file | Pass. |
+| `python -m scripts.check_repository` | Pass, zero forbidden tracked artifacts, 0.34 s. |
+| `python -m scripts.check_workflows` | Pass, zero workflow contract violations, 0.27 s. |
+| `python -m scripts.requirements_input` | Pass, developer dependency declarations matched, 0.30 s. |
+| `python -m build --no-isolation` | Pass, source distribution and wheel built, 21.26 s. |
+| `python -m scripts.demo_model` | Pass, visit, rollback, billing and denial demonstration, 0.55 s. |
+| `python -m pip_audit --requirement requirements.txt` | First sandboxed attempt could not upgrade its audit environment. Pass with network authorization, no known vulnerabilities reported, 56.30 s. |
+| `python -m pip_audit --requirement requirements-dev.txt --disable-pip` | First sandboxed attempt could not reach PyPI. Pass with network authorization, no known vulnerabilities reported, 7.24 s. |
+
+Both mypy runs confirmed the former `[unreachable]` error is absent with `warn_unreachable = true`. M4 moved high-contrast detection to a runtime probe for `ctypes.windll`, so mypy no longer evaluates a redundant fallback in a platform-pruned branch. The tested change keeps the quality rule enabled. The CI workflow review covered the Ubuntu quality job, Ubuntu and Windows unit matrix, package build, demonstration, dependency audits and CodeQL. GitHub-hosted job results and CodeQL were outside this local run.
+
+### Tkinter cleanup warning
+
+The full runs reproduced `RuntimeError: main thread is not in main loop` in `tkinter.Variable.__del__`, reported during the scheduling presenter test. Two diagnostic runs through the rest of the repository, using `--ignore=tests/independent/m4` solely to isolate the warning, also reproduced it. They each had 1,015 passes, seven skips and one warning in 36.65 s and 27.39 s respectively.
+
+The allocation trace identified `status_var`, `conflict_var`, `meta_var` and `reason_var` from two production `ClinicalViewFrame` instances mounted directly by the existing standalone clinical-view unit test. An `asyncio_0` worker later collected these variables during a deep copy. This localizes the observed warning to the lifetime of those unit-test widgets, outside the independent M4 harness. The trace provides no evidence of a Tk call made directly by the scheduling presenter or of the warning occurring in the integrated desktop. [Standalone view test](../../../tests/unit/desktop/test_clinical_view.py#L261) · [Tk variable allocation](../../../src/clinic_management/desktop/views/clinical.py#L72)
+
+### Remaining verification
+
+Hosted authenticated workflows, integrated shared-shell and WSS behavior, and installed or two-workstation operation remain unverified. The tested revision has no integrated M1 shell. Seven PostgreSQL tests remained at their existing skips because the approved isolated database and fixture flags were unavailable. Backup restoration still requires M1's authorized isolated target and paired synthetic before-and-after evidence. No PostgreSQL test, hosted authentication flow or restore was performed for this verification.
+
+### Files updated by M5
+
+- [`test_s3_by_m5.py`](../../../tests/independent/m4/test_s3_by_m5.py) extends the patient-switch case to check every prescription field, the filter and the cleared corrections view.
+- [`test_s3_reverification.py`](../../../tests/independent/m4/test_s3_reverification.py) adds four follow-up cases using the existing harness.
+- [`m5-independent-m4.md`](m5-independent-m4.md) appends the second verification and preserves the initial findings.
