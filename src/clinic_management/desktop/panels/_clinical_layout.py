@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import tkinter as tk
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from tkinter import ttk
 from typing import Literal
 from uuid import UUID
 
 from clinic_management.application.contracts.clinical import ClinicalEntrySummary
 from clinic_management.application.contracts.visit import ServiceSnapshot
+from clinic_management.desktop.panels._clinical_dispatch import (
+    release_tk_variables,
+    release_widget_tree,
+)
 from clinic_management.desktop.panels._clinical_helpers import (
     BASE_UNIT,
     PANEL_PADDING,
@@ -76,6 +80,7 @@ class ClinicalWidgets:
     services_list: tk.Listbox
     confirm_services_btn: ttk.Button
     stacked: bool = False
+    _timers: list[str] = field(default_factory=list)
 
     def set_status(self, text: str, kind: str) -> None:
         """Update the single consolidated status banner without stacking widgets."""
@@ -86,16 +91,7 @@ class ClinicalWidgets:
 
     def read_rx_form(self) -> PrescriptionFormValues:
         """Capture current prescription builder field inputs on the Tk thread."""
-        return PrescriptionFormValues(
-            name=self.rx_vars["name"].get(),
-            strength=self.rx_vars["strength"].get(),
-            form=self.rx_vars["form"].get(),
-            dose=self.rx_vars["dose"].get(),
-            route=self.rx_vars["route"].get(),
-            frequency=self.rx_vars["frequency"].get(),
-            duration=self.rx_vars["duration"].get(),
-            instructions=self.rx_vars["instructions"].get(),
-        )
+        return PrescriptionFormValues(**{key: var.get() for key, var in self.rx_vars.items()})
 
     def clear_rx_form(self) -> None:
         """Clear prescription inputs after adding a valid line item."""
@@ -156,11 +152,12 @@ class ClinicalWidgets:
         selected_history_id: UUID | None,
     ) -> None:
         """Enable or disable write controls per authorization, state and pending flag."""
-        blocked = bool(state.error_code) and not state.stale_conflict
+        blocked = (bool(state.error_code) and not state.stale_conflict) or state.loading
+        cons = state.consultation
         can_start = (
             enabled
             and not blocked
-            and state.consultation is None
+            and cons is None
             and state.appointment_id is not None
             and state.patient_id is not None
         )
@@ -171,8 +168,10 @@ class ClinicalWidgets:
         )
         self.view_frame.note_text.configure(state=note_state)
         self.view_frame.save_btn.configure(state="normal" if can_edit else "disabled")
-        self.view_frame.finalize_btn.configure(state="normal" if can_edit else "disabled")
-        can_rx = enabled and state.consultation is not None and bool(state.prescription_items)
+        unsaved = state.dirty or (cons is not None and state.local_note != cons.note)
+        can_finalize = enabled and state.note_editable and not unsaved
+        self.view_frame.finalize_btn.configure(state="normal" if can_finalize else "disabled")
+        can_rx = enabled and cons is not None and bool(state.prescription_items)
         self.view_frame.issue_rx_btn.configure(state="normal" if can_rx else "disabled")
         has_entry = state.entry_history is not None or selected_history_id is not None
         self.view_frame.amend_btn.configure(
@@ -250,14 +249,54 @@ class ClinicalWidgets:
         on_ctrl_f: Callable[[object], str],
         on_escape: Callable[[object], str],
         on_configure: Callable[[tk.Event[tk.Misc]], None],
+        on_note_edited: Callable[[], None],
     ) -> None:
-        """Attach keyboard shortcuts and responsive layout listener without Enter submits."""
+        """Attach keyboard, clipboard and responsive listeners without Enter submits."""
         self.root.bind("<Control-f>", on_ctrl_f)
         self.root.bind("<Control-F>", on_ctrl_f)
         self.root.bind("<Escape>", on_escape)
         self.root.bind("<Configure>", on_configure)
         self.filter_entry.bind("<Escape>", on_escape)
+        note_w = self.view_frame.note_text
+
+        def _defer_sync(_event: object = None) -> None:
+            """Synchronize note text after clipboard or mouse edit completes on Tk."""
+            after_idle = getattr(note_w, "after_idle", None)
+            if callable(after_idle):
+                tid = after_idle(on_note_edited)
+                if isinstance(tid, str):
+                    self._timers.append(tid)
+            else:
+                on_note_edited()
+
+        for seq in ("<KeyRelease>", "<ButtonRelease-1>", "<FocusOut>", "<<Modified>>"):
+            note_w.bind(seq, lambda _e: on_note_edited())
+        for seq in ("<<Paste>>", "<<Cut>>"):
+            note_w.bind(seq, _defer_sync)
         self.root.grid(row=0, column=0, sticky="nsew")
+
+    def release(self) -> None:
+        """Unbind widget listeners, cancel timers and release variable/command cycles."""
+        vf = self.view_frame
+        buttons: tuple[object, ...] = (
+            self.start_btn,
+            self.compare_btn,
+            self.add_rx_btn,
+            self.remove_rx_btn,
+            self.up_rx_btn,
+            self.down_rx_btn,
+            self.open_entry_btn,
+            self.confirm_services_btn,
+            vf.save_btn,
+            vf.finalize_btn,
+            vf.reload_btn,
+            vf.issue_rx_btn,
+            vf.amend_btn,
+        )
+        release_widget_tree(self._timers, self.root, self.filter_entry, vf.note_text, buttons, vf)
+        release_tk_variables(*vars(self).values(), *self.rx_vars.values(), *vars(vf).values())
+        self.rx_vars.clear()
+        self.rx_entries.clear()
 
 
 def _build_rx_builder(
@@ -278,28 +317,27 @@ def _build_rx_builder(
     box = ttk.LabelFrame(parent, text="Prescription Line Builder", padding=BASE_UNIT)
     box.grid(row=row, column=0, sticky="ew", pady=(BASE_UNIT, 0))
     specs = (
-        ("name", "Medication *", ""),
-        ("strength", "Strength (e.g. 500 mg)", ""),
-        ("form", "Form (e.g. capsule)", ""),
-        ("dose", "Dose * (e.g. 1 tab)", ""),
-        ("route", "Route * (e.g. oral)", ""),
-        ("frequency", "Frequency * (e.g. tid)", ""),
-        ("duration", "Duration * (e.g. 7d)", ""),
-        ("instructions", "Instructions", ""),
+        ("name", "Medication *"),
+        ("strength", "Strength (e.g. 500 mg)"),
+        ("form", "Form (e.g. capsule)"),
+        ("dose", "Dose * (e.g. 1 tab)"),
+        ("route", "Route * (e.g. oral)"),
+        ("frequency", "Frequency * (e.g. tid)"),
+        ("duration", "Duration * (e.g. 7d)"),
+        ("instructions", "Instructions"),
     )
     vars_map: dict[str, tk.StringVar] = {}
     entries_map: dict[str, ttk.Entry] = {}
-    for idx, (key, label_text, initial) in enumerate(specs):
+    for idx, (key, label_text) in enumerate(specs):
         row_idx, col_idx = divmod(idx, 4)
         ttk.Label(box, text=label_text).grid(
             row=row_idx * 2, column=col_idx, sticky="w", padx=(0, BASE_UNIT)
         )
-        var = tk.StringVar(master=box, value=initial)
+        var = tk.StringVar(master=box, value="")
         entry = ttk.Entry(box, textvariable=var, width=15)
         entry.grid(row=row_idx * 2 + 1, column=col_idx, sticky="ew", padx=(0, BASE_UNIT), pady=2)
         box.columnconfigure(col_idx, weight=1)
-        vars_map[key] = var
-        entries_map[key] = entry
+        vars_map[key], entries_map[key] = var, entry
     err_var = tk.StringVar(master=box, value="")
     ttk.Label(box, textvariable=err_var, style="ClinicalError.TLabel").grid(
         row=4, column=0, columnspan=4, sticky="w", pady=(4, 0)
@@ -343,7 +381,6 @@ def _build_side_pane(
     history_list.grid(row=2, column=0, sticky="nsew", pady=(4, BASE_UNIT))
     open_btn = ttk.Button(side, text="Add / View Corrections", command=callbacks.on_open_entry)
     open_btn.grid(row=3, column=0, sticky="w", pady=(0, BASE_UNIT))
-
     ttk.Label(side, text="Billable Services (distinct IDs only)", style="ClinicalBody.TLabel").grid(
         row=4, column=0, sticky="w"
     )
@@ -366,7 +403,6 @@ def build_clinical_layout(parent: tk.Misc, callbacks: LayoutCallbacks) -> Clinic
     root.columnconfigure(0, weight=3)
     root.columnconfigure(1, weight=2)
     root.rowconfigure(1, weight=1)
-
     header = ttk.Frame(root, style="ClinicalCard.TFrame", padding=BASE_UNIT)
     header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, BASE_UNIT))
     header.columnconfigure(0, weight=1)
@@ -416,7 +452,6 @@ def build_clinical_layout(parent: tk.Misc, callbacks: LayoutCallbacks) -> Clinic
     view_frame.save_btn.configure(style="ClinicalPrimary.TButton")
     view_frame.finalize_btn.configure(text="Finalize Note")
     view_frame.amend_btn.configure(text="Add Correction")
-    view_frame.note_text.bind("<KeyRelease>", lambda _e: callbacks.on_note_edited())
 
     side = ttk.Frame(root, style="ClinicalCard.TFrame", padding=BASE_UNIT)
     side.grid(row=1, column=1, sticky="nsew", padx=(BASE_UNIT, 0))

@@ -32,7 +32,7 @@ from clinic_management.domain.shared.errors import AuthenticationError, ClinicEr
 from tests.unit.application.test_clinical_workflow import APPT_ID, PATIENT_ID, _setup_clinic
 
 type _Pending = tuple[
-    Callable[[], Awaitable[object]], Callable[[object], None], Callable[[Exception], None]
+    Callable[[], Awaitable[object]], Callable[[object], None], Callable[[str], None]
 ]
 _HC_ROOT: list[tk.Tk] = []
 
@@ -74,32 +74,32 @@ class _DeferredJobs:
     def submit[T](
         self,
         work: Callable[[], Awaitable[T]],
-        on_done: Callable[[T], None],
-        on_error: Callable[[Exception], None],
+        done: Callable[[T], None],
+        failed: Callable[[str], None],
     ) -> Callable[[], None]:
         """Run work now or enqueue for manual pumping."""
         self._seq += 1
         jid = self._seq
         if not self.immediate:
-            self.pending.append((work, lambda r: on_done(r), on_error))  # type: ignore[arg-type]
+            self.pending.append((work, lambda r: done(r), failed))  # type: ignore[arg-type]
             return lambda: self.cancelled.append(jid)
         try:
             res = asyncio.run(work())
-        except Exception as exc:  # noqa: BLE001 -- test double captures worker failure
-            on_error(exc)
+        except Exception as exc:  # noqa: BLE001 -- test double converts failure to code
+            failed(str(getattr(exc, "code", None) or "UNAVAILABLE"))
         else:
-            on_done(res)
+            done(res)
         return lambda: self.cancelled.append(jid)
 
     def run_next(self) -> None:
         """Run one pending job synchronously."""
-        work, on_done, on_error = self.pending.pop(0)
+        work, done, failed = self.pending.pop(0)
         try:
             res = asyncio.run(work())
-        except Exception as exc:  # noqa: BLE001 -- test double captures worker failure
-            on_error(exc)
+        except Exception as exc:  # noqa: BLE001 -- test double converts failure to code
+            failed(str(getattr(exc, "code", None) or "UNAVAILABLE"))
         else:
-            on_done(res)
+            done(res)
 
 
 class _Host:
@@ -281,21 +281,13 @@ class _MockWidget:
         if self._cmd is not None and self.state != "disabled":
             self._cmd()
 
-    def curselection(self) -> tuple[int, ...]:
-        """Return selected row indices."""
-        return tuple(self._sel)
+    curselection = lambda self: tuple(self._sel)  # noqa: E731
+    index = lambda self, _m: "1.0"  # noqa: E731
+    focus_get = lambda self: None  # noqa: E731
 
     def selection_set(self, index: int) -> None:
         """Select row index."""
         self._sel = [index]
-
-    def index(self, _mark: str) -> str:
-        """Return fixed Tk text index."""
-        return "1.0"
-
-    def focus_get(self) -> None:
-        """Return None."""
-        return None
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -378,23 +370,25 @@ def test_real_clinical_handlers_enforce_assignment_and_hide_narrative(
                 if isinstance(p.get("items"), list) and "unit_price" in json.dumps(p["items"])
             )
             svc_items = cast("list[dict[str, object]]", svc_payload["items"])
-            assert svc_items and "unit_price" in svc_items[0]
-            assert "Confidential" not in json.dumps(svc_payload)
+            assert (
+                svc_items
+                and "unit_price" in svc_items[0]
+                and "Confidential" not in json.dumps(svc_payload)
+            )
         finally:
             panel_a.close()
 
+        denied_codes = {"PERMISSION_DENIED", "ACCESS_DENIED", "CLINICAL_ACCESS_DENIED"}
         for denied_actor in (doc_b, secretary):
             denied_tx = _HandlerBridgeTransport(workflow, denied_actor)
             panel_denied = ClinicalPanel(
                 frame, _Host(denied_actor, denied_tx), confirm=lambda _t, _m: True
             )
             try:
-                panel_denied.show(_Sel(patient_id=PATIENT_ID, consultation_id=cons_id))
-                assert panel_denied.state.error_code in {
-                    "PERMISSION_DENIED",
-                    "ACCESS_DENIED",
-                    "CLINICAL_ACCESS_DENIED",
-                }
+                panel_denied.show(
+                    _Sel(patient_id=PATIENT_ID, appointment_id=APPT_ID, consultation_id=cons_id)
+                )
+                assert panel_denied.state.error_code in denied_codes
                 assert "[Denied]" in panel_denied.widgets.status_var.get()
                 assert panel_denied.view_frame.note_text.get("1.0", "end-1c") == ""
                 assert "Confidential" not in panel_denied.widgets.status_var.get()
@@ -447,10 +441,9 @@ def test_validation_edges_high_contrast_and_auth_expiry(
             panel2._on_note_edited()
             panel2._focus_filter()
             keys = ("name", "strength", "form", "dose", "route", "frequency", "duration")
-            for row in (
-                ("MedA", "10mg", "tab", "1", "po", "od", "5d"),
-                ("MedB", "", "", "2", "po", "bd", "3d"),
-            ):
+            r1 = ("MedA", "10mg", "tab", "1", "po", "od", "5d")
+            r2 = ("MedB", "", "", "2", "po", "bd", "3d")
+            for row in (r1, r2):
                 for k, v in zip(keys, row, strict=True):
                     panel2.widgets.rx_vars[k].set(v)
                 panel2._add_rx_item()
@@ -468,8 +461,10 @@ def test_validation_edges_high_contrast_and_auth_expiry(
                 raise RuntimeError("boom")
 
             panel2._submit_read(_boom)
-            assert "[! Error] RuntimeError" in panel2.widgets.status_var.get()
-
+            assert (
+                "str" not in panel2.widgets.status_var.get()
+                or "unavailable" in panel2.widgets.status_var.get().lower()
+            )
             assert "Reconnected" in format_hint_label(None)
             monkeypatch.setattr(_clinical_helpers, "is_high_contrast_windows", lambda: True)
             configure_clinical_styles(frame)

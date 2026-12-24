@@ -5,7 +5,7 @@ from __future__ import annotations
 import tkinter as tk
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from tkinter import messagebox, ttk
+from tkinter import ttk
 from typing import Literal, Protocol, cast
 from uuid import UUID
 
@@ -109,8 +109,9 @@ class JobsLike(Protocol):
     def submit[T](
         self,
         work: Callable[[], Awaitable[T]],
-        on_done: Callable[[T], None],
-        on_error: Callable[[Exception], None],
+        done: Callable[[T], None],
+        failed: Callable[[str | Exception], None],
+        /,
     ) -> Callable[[], None]:
         """Schedule async work off the Tk thread and return a cancel callable."""
         ...
@@ -237,12 +238,18 @@ DENIED_OR_UNAVAILABLE_CODES = frozenset(
         "PERMISSION_DENIED",
         "UNAUTHENTICATED",
         "NOT_FOUND",
+        "CONTEXT_MISMATCH",
     }
 )
 
 
 def describe_clinical_state(state: ClinicalViewState) -> StatusDisplay:
     """Derive single text+symbol status summary from ``ClinicalViewState``."""
+    if state.error_code == "CONTEXT_MISMATCH":
+        return StatusDisplay(
+            text="[! Error] Encounter mismatch — reselect patient and appointment",
+            kind="error",
+        )
     if (
         state.error_code in DENIED_OR_UNAVAILABLE_CODES
         or state.status_key == "access.permission_denied"
@@ -322,22 +329,6 @@ def format_history_row(summary: ClinicalEntrySummary) -> str:
     return f"{summary.recorded_at.isoformat()} | {summary.kind}{tag}"
 
 
-def replace_selection_services(
-    current: SelectionLike,
-    service_ids: tuple[UUID, ...],
-) -> SelectionLike:
-    """Clone ``current`` with distinct selected ``service_ids`` while preserving context."""
-    unique = tuple(dict.fromkeys(service_ids))
-    builder = cast("_SelectionBuilder", type(current))
-    return builder(
-        patient_id=current.patient_id,
-        appointment_id=current.appointment_id,
-        consultation_id=current.consultation_id,
-        service_ids=unique,
-        invoice_id=current.invoice_id,
-    )
-
-
 def format_hint_label(hint: ChangeHint | None) -> str:
     """Format safe diagnostic summary for refresh announcement."""
     if hint is None:
@@ -351,97 +342,59 @@ def selected_indices(listbox: tk.Listbox) -> tuple[int, ...]:
     return tuple(int(idx) for idx in raw)
 
 
-class PanelJobTracker:
-    """Track cancellable jobs submitted to M1's ``Jobs`` bridge."""
-
-    def __init__(self) -> None:
-        """Initialize active job cancellation registry."""
-        self._cancels: dict[int, Callable[[], None]] = {}
-        self._next_id = 0
-
-    def submit(
-        self,
-        jobs: JobsLike,
-        work: Callable[[], Awaitable[object]],
-        on_done: Callable[[object], None],
-        on_error: Callable[[Exception], None],
-    ) -> None:
-        """Register and submit async work, unregistering upon completion."""
-        self._next_id += 1
-        job_id = self._next_id
-
-        def _handle_done(result: object) -> None:
-            """Pop tracking slot and forward result."""
-            self._cancels.pop(job_id, None)
-            on_done(result)
-
-        def _handle_error(exc: Exception) -> None:
-            """Pop tracking slot and forward exception."""
-            self._cancels.pop(job_id, None)
-            on_error(exc)
-
-        self._cancels[job_id] = jobs.submit(work, _handle_done, _handle_error)
-
-    def cancel_all(self) -> None:
-        """Cancel all still-pending jobs and clear registry."""
-        for cancel in tuple(self._cancels.values()):
-            cancel()
-        self._cancels.clear()
+def build_service_handoff_selection(
+    current: SelectionLike,
+    *,
+    patient_id: UUID,
+    appointment_id: UUID,
+    consultation_id: UUID,
+    service_ids: tuple[UUID, ...],
+) -> SelectionLike:
+    """Build immutable selection with validated encounter references and distinct services."""
+    unique = tuple(dict.fromkeys(service_ids))
+    builder = cast("_SelectionBuilder", type(current))
+    return builder(
+        patient_id=patient_id,
+        appointment_id=appointment_id,
+        consultation_id=consultation_id,
+        service_ids=unique,
+        invoice_id=None,
+    )
 
 
-ConfirmCallback = Callable[[str, str], bool]
+def validate_amendment_inputs(
+    target_id: UUID | None, reason: str, replacement_content: str
+) -> str | None:
+    """Validate selected entry and non-empty correction fields before confirmation."""
+    if target_id is None:
+        return "[! Error] Open an entry before adding a correction"
+    if not reason.strip() or not replacement_content.strip():
+        return "[! Error] Provide both correction reason and text"
+    return None
 
 
-def default_confirm(title: str, message: str) -> bool:
-    """Ask confirmation defaulting focus to the safe negative button."""
-    return bool(messagebox.askyesno(title, message, default="no"))
+def validate_handoff_preconditions(state: ClinicalViewState) -> str | None:
+    """Verify finalized encounter is active cleanly before confirming billing services."""
+    cons = state.consultation
+    if (
+        state.patient_id is None
+        or cons is None
+        or cons.status is not ConsultationStatus.FINAL
+        or state.error_code is not None
+    ):
+        return "[! Error] Finalize visit before confirming billing"
+    return None
 
 
-class _GuardedPanelTarget(Protocol):
-    """Panel interface consumed by ``EpochGuardedViewPort``."""
-
-    @property
-    def epoch(self) -> int:
-        """Return session epoch."""
-        ...
-
-    @property
-    def visit_token(self) -> int:
-        """Return active visit token."""
-        ...
-
-    @property
-    def host(self) -> HostLike:
-        """Return host."""
-        ...
-
-    def apply_state(
-        self,
-        state: ClinicalViewState,
-        *,
-        expected_epoch: int,
-        expected_visit: int,
-    ) -> None:
-        """Apply state on Tk thread."""
-        ...
+def validate_start_context(patient_id: UUID | None, appointment_id: UUID | None) -> str | None:
+    """Ensure active checked-in appointment and patient are selected before start."""
+    if patient_id is None or appointment_id is None:
+        return "[! Error] Select patient & checked-in appointment"
+    return None
 
 
-class EpochGuardedViewPort:
-    """Marshall presenter updates onto Tk via ``Jobs.post`` with epoch and visit guards."""
-
-    def __init__(self, panel: _GuardedPanelTarget) -> None:
-        """Bind adapter to the owning panel."""
-        self._panel = panel
-
-    def render(self, state: ClinicalViewState) -> None:
-        """Schedule widget update on Tk only if epoch and visit remain current."""
-        expected_epoch = self._panel.epoch
-        expected_visit = self._panel.visit_token
-
-        def _apply() -> None:
-            """Apply state on Tk if panel, epoch and active visit still match."""
-            self._panel.apply_state(
-                state, expected_epoch=expected_epoch, expected_visit=expected_visit
-            )
-
-        self._panel.host.jobs.post(_apply)
+def validate_issue_rx_preconditions(state: ClinicalViewState) -> str | None:
+    """Ensure an active visit and at least one draft medication line exist."""
+    if state.consultation is None or not state.prescription_items:
+        return "[! Error] Load a visit and add at least one item"
+    return None

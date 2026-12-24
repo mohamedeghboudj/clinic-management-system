@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Protocol
@@ -75,9 +76,12 @@ class ClinicalPresenter:
     client: ClinicalApiClient
     view: ClinicalViewPort
     state: ClinicalViewState = field(default_factory=ClinicalViewState)
+    is_current: Callable[[], bool] | None = None
 
     def _emit(self, next_state: ClinicalViewState) -> ClinicalViewState:
         """Persist updated UI state and push it to the view."""
+        if self.is_current is not None and not self.is_current():
+            return self.state
         self.state = next_state
         self.view.render(next_state)
         return next_state
@@ -122,15 +126,17 @@ class ClinicalPresenter:
         status_key: str | None = None,
         error_code: str | None = None,
     ) -> ClinicalViewState:
-        """Clear clinical content and private history when switching context or signing out."""
-        return self._emit(
-            ClinicalViewState(
-                patient_id=patient_id,
-                appointment_id=appointment_id,
-                status_key=status_key,
-                error_code=error_code,
-            )
+        """Clear clinical content unconditionally when switching context or signing out."""
+        next_state = ClinicalViewState(
+            patient_id=patient_id,
+            appointment_id=appointment_id,
+            status_key=status_key,
+            error_code=error_code,
         )
+        self.state = next_state
+        if self.is_current is None or self.is_current():
+            self.view.render(next_state)
+        return next_state
 
     def mark_dirty(self, note: str) -> ClinicalViewState:
         """Record unsaved local note changes without mutating server consultation state."""
@@ -176,13 +182,43 @@ class ClinicalPresenter:
         except ClinicError as exc:
             return self._record_error(exc)
 
-    async def load_consultation(self, consultation_id: UUID) -> ClinicalViewState:
-        """Load authoritative consultation text and optimistic version from the API."""
+    async def load_consultation(
+        self,
+        consultation_id: UUID,
+        *,
+        expected_appointment_id: UUID | None = None,
+        expected_patient_id: UUID | None = None,
+    ) -> ClinicalViewState:
+        """Load authoritative consultation and validate encounter consistency before emit."""
+        if expected_patient_id is not None and expected_appointment_id is None:
+            return self._emit(
+                ClinicalViewState(
+                    status_key="clinical.ui.context_mismatch",
+                    error_code="CONTEXT_MISMATCH",
+                )
+            )
         try:
             view = await self.client.get_consultation(consultation_id)
+            req_appt = (
+                expected_appointment_id
+                if expected_appointment_id is not None
+                else self.state.appointment_id
+            )
+            if req_appt is not None and view.appointment_id != req_appt:
+                return self._emit(
+                    ClinicalViewState(
+                        status_key="clinical.ui.context_mismatch",
+                        error_code="CONTEXT_MISMATCH",
+                    )
+                )
             return self._emit(
                 replace(
                     self.state,
+                    patient_id=(
+                        expected_patient_id
+                        if expected_patient_id is not None
+                        else self.state.patient_id
+                    ),
                     appointment_id=view.appointment_id,
                     consultation=view,
                     local_note=view.note,
@@ -255,9 +291,15 @@ class ClinicalPresenter:
             return self._record_error(exc)
 
     async def finalize_current(self) -> ClinicalViewState:
-        """Finalize active consultation at current version and reload history index."""
+        """Finalize active consultation once confirmed and free of unsaved or stale edits."""
         current = self.state.consultation
-        if current is None:
+        if (
+            current is None
+            or current.status is not ConsultationStatus.DRAFT
+            or self.state.dirty
+            or self.state.stale_conflict
+            or self.state.local_note != current.note
+        ):
             return self.state
         try:
             receipt = await self.client.finalize_consultation(

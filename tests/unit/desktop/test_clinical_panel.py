@@ -38,7 +38,7 @@ T_NOW = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
 
 
 type _PendingJob = tuple[
-    Callable[[], Awaitable[object]], Callable[[object], None], Callable[[Exception], None]
+    Callable[[], Awaitable[object]], Callable[[object], None], Callable[[str], None]
 ]
 _SHARED_ROOT: list[tk.Tk] = []
 
@@ -89,34 +89,32 @@ class _FakeJobs:
     def submit[T](
         self,
         work: Callable[[], Awaitable[T]],
-        on_done: Callable[[T], None],
-        on_error: Callable[[Exception], None],
+        done: Callable[[T], None],
+        failed: Callable[[str], None],
     ) -> Callable[[], None]:
         """Run coroutine immediately or defer for explicit concurrency testing."""
         self._next_id += 1
         job_id = self._next_id
         if not self.immediate:
-            self.pending.append(
-                (work, lambda res: on_done(res), on_error)  # type: ignore[arg-type]
-            )
+            self.pending.append((work, lambda r: done(r), failed))  # type: ignore[arg-type]
             return lambda: self.cancelled.append(job_id)
         try:
             result = asyncio.run(work())
-        except Exception as exc:  # noqa: BLE001 -- test double captures async failures cleanly
-            on_error(exc)
+        except Exception as exc:  # noqa: BLE001 -- test double converts failures to codes
+            failed(str(getattr(exc, "code", None) or "UNAVAILABLE"))
         else:
-            on_done(result)
+            done(result)
         return lambda: self.cancelled.append(job_id)
 
     def run_next_pending(self) -> None:
         """Execute one deferred async job synchronously for test determinism."""
-        work, on_done, on_error = self.pending.pop(0)
+        work, done, failed = self.pending.pop(0)
         try:
             result = asyncio.run(work())
-        except Exception as exc:  # noqa: BLE001 -- test double routes worker failures
-            on_error(exc)
+        except Exception as exc:  # noqa: BLE001 -- test double converts failures to codes
+            failed(str(getattr(exc, "code", None) or "UNAVAILABLE"))
         else:
-            on_done(result)
+            done(result)
         self.drain_posted()
 
 
@@ -220,9 +218,8 @@ class _HeadlessWidget:
         if self._command is not None and self.state != "disabled":
             self._command()
 
-    def focus_get(self) -> None:
-        """Return None in headless harness."""
-        return None
+    focus_get = lambda self: None  # noqa: E731
+    index = lambda self, _m: "1.0"  # noqa: E731
 
     def curselection(self) -> tuple[int, ...]:
         """Return selected listbox rows."""
@@ -231,10 +228,6 @@ class _HeadlessWidget:
     def selection_set(self, index: int) -> None:
         """Mark row index selected."""
         self._selected = [index]
-
-    def index(self, _mark: str) -> str:
-        """Return fixed text index."""
-        return "1.0"
 
 
 def _install_headless_tk(monkeypatch: pytest.MonkeyPatch) -> tk.Tk:
@@ -312,10 +305,7 @@ def _rx_names(panel: ClinicalPanel) -> list[str]:
 
 
 def _panel(
-    container: tk.Misc,
-    *,
-    immediate: bool = True,
-    confirm_answers: list[bool] | None = None,
+    container: tk.Misc, *, immediate: bool = True, confirm_answers: list[bool] | None = None
 ) -> tuple[ClinicalPanel, _FakeHost, _FakeTransport]:
     """Create mounted ``ClinicalPanel`` with scripted confirmation responses."""
     tx = _FakeTransport()
@@ -384,7 +374,11 @@ def test_finalize_prescriptions_corrections_and_billing_selection(
     with _tk_frame(monkeypatch) as container:
         panel, host, tx = _panel(container, confirm_answers=[False, True, True, True, True])
         try:
-            panel.show(_FakeSelection(patient_id=PATIENT_ID, consultation_id=CONS_ID))
+            panel.show(
+                _FakeSelection(
+                    patient_id=PATIENT_ID, appointment_id=APPT_ID, consultation_id=CONS_ID
+                )
+            )
             cons = panel.state.consultation
             assert cons is not None and cons.status is ConsultationStatus.DRAFT
             panel.finalize()
@@ -392,7 +386,6 @@ def test_finalize_prescriptions_corrections_and_billing_selection(
             panel.finalize()
             assert _attr(panel.state.consultation, "status") is ConsultationStatus.FINAL
             assert str(panel.view_frame.note_text.cget("state")) == "disabled"
-
             panel.widgets.add_rx_btn.invoke()
             assert "required" in panel.widgets.rx_error_var.get().lower()
             for vals in (
@@ -410,18 +403,16 @@ def test_finalize_prescriptions_corrections_and_billing_selection(
             assert _rx_names(panel) == ["Amoxicillin"]
             panel.view_frame.issue_rx_btn.invoke()
             assert panel.state.prescription_items == ()
-
             panel.widgets.history_list.selection_set(0)
             panel.widgets.open_entry_btn.invoke()
             assert panel.state.entry_history is not None
             panel.view_frame.reason_var.set("Clarify dosage")
             panel.view_frame.replacement_text.insert(0, "Amoxicillin 500 mg updated note")
             panel.view_frame.amend_btn.invoke()
-            corr = panel.view_frame.corrections_text.get("1.0", "end")
-            assert "CORRECTION #1" in corr and "Clarify dosage" in corr
-
+            assert "CORRECTION #1" in panel.view_frame.corrections_text.get("1.0", "end")
             panel.widgets.services_list.selection_set(0)
             panel.widgets.confirm_services_btn.invoke()
+            assert host.current().consultation_id == CONS_ID
             assert host.current().service_ids == (SVC_ID,) and len(tx.calls) > 0
         finally:
             panel.close()
@@ -434,17 +425,23 @@ def test_denials_context_switch_reconnect_stale_epoch_and_layout(
     with _tk_frame(monkeypatch) as container:
         panel, host, tx = _panel(container, confirm_answers=[False, True])
         try:
-            panel.show(_FakeSelection(patient_id=PATIENT_ID, consultation_id=CONS_ID))
+            panel.show(
+                _FakeSelection(
+                    patient_id=PATIENT_ID, appointment_id=APPT_ID, consultation_id=CONS_ID
+                )
+            )
             panel.view_frame.note_text.insert("end", " + unsaved draft")
             panel._on_note_edited()
             assert panel.state.dirty is True
-            panel.show(_FakeSelection(patient_id=uuid4(), appointment_id=uuid4()))
-            assert panel.state.patient_id == PATIENT_ID
+            other_sel = _FakeSelection(patient_id=uuid4(), appointment_id=uuid4())
+            assert panel.can_leave(other_sel) is False and panel.state.patient_id == PATIENT_ID
             assert "unsaved draft" in panel.view_frame.note_text.get("1.0", "end")
             tx.note, tx.version = "Remote server edit", 3
             panel.refresh(None)
-            assert panel.state.stale_conflict is True
-            assert "unsaved draft" in panel.view_frame.note_text.get("1.0", "end")
+            assert (
+                panel.state.stale_conflict is True
+                and "unsaved draft" in panel.view_frame.note_text.get("1.0", "end")
+            )
             unrelated = ChangeHint(
                 event_id=uuid4(),
                 event_type="APPOINTMENT_BOOKED",
@@ -454,13 +451,18 @@ def test_denials_context_switch_reconnect_stale_epoch_and_layout(
             panel.refresh(unrelated)
             assert not any(m == "POST" and p == "/consultations" for m, p, *_ in tx.calls)
             other_patient = uuid4()
+            assert panel.can_leave(_FakeSelection(patient_id=other_patient)) is True
             panel.show(_FakeSelection(patient_id=other_patient))
-            assert panel.state.patient_id == other_patient
-            assert panel.view_frame.note_text.get("1.0", "end-1c") == ""
+            assert (
+                panel.state.patient_id == other_patient
+                and panel.view_frame.note_text.get("1.0", "end-1c") == ""
+            )
             tx.fail_denied = True
             panel.refresh(None)
-            assert panel.state.error_code == "ACCESS_DENIED"
-            assert "[Denied]" in panel.widgets.status_var.get()
+            assert (
+                panel.state.error_code == "ACCESS_DENIED"
+                and "[Denied]" in panel.widgets.status_var.get()
+            )
             assert panel.view_frame.note_text.get("1.0", "end-1c") == ""
             host.session = replace(host.session, epoch=2)
             panel.apply_state(
@@ -486,7 +488,9 @@ def test_clinical_panel_headless_ci_harness(monkeypatch: pytest.MonkeyPatch) -> 
     root = _install_headless_tk(monkeypatch)
     panel, host, _ = _panel(root)
     try:
-        panel.show(_FakeSelection(patient_id=PATIENT_ID, consultation_id=CONS_ID))
+        panel.show(
+            _FakeSelection(patient_id=PATIENT_ID, appointment_id=APPT_ID, consultation_id=CONS_ID)
+        )
         assert panel.state.consultation is not None and not host.selections
         assert "Initial note" in panel.view_frame.note_text.get("1.0", "end")
     finally:

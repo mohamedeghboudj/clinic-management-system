@@ -4,17 +4,38 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import cast
 from uuid import UUID, uuid4
 
 from clinic_management.application.contracts.visit import (
     ChangeHint,
+    ConsultationView,
 )
 from clinic_management.desktop.clients.clinical import ClinicalApiClient
+from clinic_management.desktop.panels._clinical_dispatch import (
+    EpochGuardedViewPort,
+    _FailureTarget,
+    _GuardedPanelTarget,
+    apply_panel_state,
+    bind_job_origin,
+    finalize_matches_snapshot,
+    format_job_failure,
+    reset_job_origin,
+    run_panel_failure,
+    should_prompt_before_leave,
+)
+from clinic_management.desktop.panels._clinical_helpers import SelectionLike
 from clinic_management.desktop.presenters.clinical import ClinicalPresenter, ClinicalViewState
 from clinic_management.domain.clinical.enums import ConsultationStatus
 from clinic_management.domain.clinical.medication import Medication
 from clinic_management.domain.clinical.prescription import PrescriptionItem
-from clinic_management.domain.shared.errors import ConflictError, PermissionDeniedError
+from clinic_management.domain.shared.errors import (
+    AuthenticationError,
+    ConflictError,
+    NotFoundError,
+    PermissionDeniedError,
+)
 
 CLINIC_ID = UUID("00000000-0000-0000-0000-000000000401")
 PATIENT_ID = UUID("00000000-0000-0000-0000-000000000402")
@@ -298,3 +319,91 @@ def test_desktop_presenter_prescriptions_sync_and_errors() -> None:
             assert (await op).error_code == "ACCESS_DENIED"
 
     asyncio.run(run())
+
+
+def test_clinical_dispatch_guards_and_error_extraction() -> None:
+    """Exercise dispatch guards, error formatting, viewport release and failure routing."""
+    assert format_job_failure(AuthenticationError(code="A", message_key="a"))[1] == "error"
+    assert format_job_failure(PermissionDeniedError(code="P", message_key="p"))[1] == "error"
+    assert format_job_failure(NotFoundError(code="N", message_key="n"))[1] == "error"
+    assert (
+        "TIMEOUT" in format_job_failure("TIMEOUT")[0]
+        or "timed out" in format_job_failure("TIMEOUT")[0].lower()
+    )
+    assert "unavailable" in format_job_failure("DEPENDENCY_UNAVAILABLE")[0].lower()
+    assert "unavailable" in format_job_failure(RuntimeError("x"))[0].lower()
+
+    draft = ConsultationView(
+        consultation_id=CONS_ID,
+        appointment_id=APPT_ID,
+        note="saved",
+        status=ConsultationStatus.DRAFT,
+        version=1,
+    )
+    clean_state = ClinicalViewState(
+        patient_id=PATIENT_ID, appointment_id=APPT_ID, consultation=draft
+    )
+    sel = cast(
+        "SelectionLike",
+        SimpleNamespace(
+            patient_id=PATIENT_ID,
+            appointment_id=APPT_ID,
+            consultation_id=None,
+            service_ids=(),
+            invoice_id=None,
+        ),
+    )
+    assert not should_prompt_before_leave(clean_state, sel, "saved", expired=True)
+    assert not should_prompt_before_leave(clean_state, sel, "saved", expired=False)
+    dirty_state = ClinicalViewState(
+        patient_id=PATIENT_ID, appointment_id=APPT_ID, consultation=draft, dirty=True
+    )
+    assert not finalize_matches_snapshot(
+        dirty_state, (1, 1, CONS_ID, 1, "saved"), epoch=1, visit_token=1, editor_text="saved"
+    )
+
+    posts: list[object] = []
+    calls: list[tuple[object, bool, object, object]] = []
+    expired_flag = [False]
+    panel_stub = SimpleNamespace(
+        epoch=1,
+        visit_token=2,
+        closed=False,
+        host=SimpleNamespace(
+            session=SimpleNamespace(epoch=1),
+            jobs=SimpleNamespace(post=lambda cb: posts.append(cb)),
+            expire=lambda: None,
+        ),
+        apply_state=lambda s, expected_epoch, expected_visit: calls.append(
+            ("apply", expected_epoch == 1, expected_visit, s)
+        ),
+        mark_expired=lambda: (not expired_flag[0], expired_flag.__setitem__(0, True))[0],
+        sync_panel_view=lambda s, *, clear, reset=None, status=None: calls.append(
+            ("sync", clear, reset, status)
+        ),
+    )
+    vp = EpochGuardedViewPort(cast("_GuardedPanelTarget", panel_stub))
+    assert vp.is_current()
+    vp.render(clean_state)
+    tok = bind_job_origin(1, 99)
+    try:
+        vp.render(clean_state)
+    finally:
+        reset_job_origin(tok)
+    assert len(posts) == 1
+    vp.release()
+    vp.render(clean_state)
+    assert not vp.is_current()
+
+    target = cast("_FailureTarget", panel_stub)
+    run_panel_failure(target, "PERMISSION_DENIED", exp_epoch=1, exp_visit=1)
+    assert not calls
+    run_panel_failure(target, "UNAUTHENTICATED", exp_epoch=1, exp_visit=2)
+    run_panel_failure(target, "UNAUTHENTICATED", exp_epoch=1, exp_visit=2)
+    run_panel_failure(target, "PERMISSION_DENIED", exp_epoch=1, exp_visit=2)
+    apply_panel_state(
+        target, ClinicalViewState(error_code="UNAUTHENTICATED"), expected_epoch=1, expected_visit=2
+    )
+    panel_stub.closed = True
+    run_panel_failure(target, "TIMEOUT", exp_epoch=1, exp_visit=2)
+    assert any(item[0] == "sync" for item in calls)
