@@ -12,6 +12,7 @@ from tests.unit.desktop.cashier_support import (
     DUE,
     VISIT,
     Host,
+    Selection,
     Session,
     Transport,
     mount_cashier,
@@ -103,13 +104,29 @@ def _exercise_window(
         "Record a payment of 400.00 DZD?",
     ]
     assert panel._model.presentation and panel._model.presentation.outstanding == "600.00 DZD"
+    reference = host.current().invoice_id
+    host.sign_out()
+    reopened = Host(Session(principal(), transport.client()), Selection(invoice_id=reference))
+    try:
+        fresh = mount_cashier(root, reopened)
+        reopened.jobs.drain()
+        form = fresh._form
+        assert form.buttons["pay"].instate(["disabled"])
+        assert "approved ledger" in form.status.get()
+        _verify_recovery_layout(root, form.frame, scale)
+        _activate(root, form.buttons["review_ledger"])
+        assert form.buttons["pay"].instate(["!disabled"])
+        assert "approved ledger" in confirmations[-1]
+        assert len(transport.state.payments) == 1
+    finally:
+        reopened.sign_out()
 
 
 def _verify_recovery_layout(root: tk.Tk, frame: ttk.Frame, scale: int) -> None:
-    """Measure the rendered form with the full unknown-outcome message visible."""
+    """Measure the rendered form with the payment hold message visible."""
     root.update_idletasks()
     width, height = frame.winfo_reqwidth(), frame.winfo_reqheight()
-    print(f"Tk scale {scale}%: {width}x{height} while payment is unknown")
+    print(f"Tk scale {scale}%: {width}x{height} with payment paused")
     assert width <= 1366 and height <= 768
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tkinter as tk
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date
 from functools import partial
 from tkinter import messagebox, ttk
@@ -26,6 +27,54 @@ _INVOICE_FIELDS = (
     ("outstanding", "Outstanding"),
     ("settlement", "Settlement"),
 )
+UNKNOWN = "Outcome unknown. The command may have committed. Check its original status."
+_PAYMENT_UNKNOWN = "Payment outcome unknown. The charge may already exist. Check payment status."
+_PAYMENT_HOLD = (
+    "Payment paused. This invoice has payment activity. Check the approved ledger, then select "
+    "Confirm ledger review before starting a separate payment."
+)
+# Draft starts at version 0. Issue advances it to 1, and only payments and reversals follow.
+ISSUED_VERSION = 1
+
+
+@dataclass(frozen=True, slots=True)
+class CashierControls:
+    """Determine the displayed actions and status from the current panel state."""
+
+    closed: bool
+    busy: bool
+    denied: bool
+    pending: str | None
+    matching: bool
+    held: bool
+    can_draft: bool
+
+    def enabled(self, invoice: InvoicePresentation | None, receipts: tuple[str, ...]) -> set[str]:
+        """Expose only actions available in the current state."""
+        if self.closed:
+            return set()
+        if self.busy:
+            return {"open"}
+        actions = {"open", "refresh"}
+        if self.pending is not None:
+            return actions | {"recover"} if self.matching else actions
+        if self.denied:
+            return actions
+        if invoice is not None:
+            return actions | invoice_actions(invoice, receipts, held=self.held)
+        return actions | {"draft"} if self.can_draft else actions
+
+    def status(self, message: str) -> str:
+        """Distinguish active work, uncertain commands and required ledger review."""
+        if self.closed or self.denied:
+            return message
+        if self.busy:
+            return "Working…"
+        if self.pending is not None:
+            if not self.matching:
+                return "Return to the original invoice or visit to reconcile the pending command."
+            return _PAYMENT_UNKNOWN if self.pending == "pay" else UNKNOWN
+        return f"{message} {_PAYMENT_HOLD}".strip() if self.held else message
 
 
 class CashierForm:
@@ -45,10 +94,11 @@ class CashierForm:
         actions: dict[str, Callable[[], None]] = {
             "open": self._open,
             "refresh": partial(panel.refresh, None),
-            "draft": panel.draft_current,
+            "draft": panel.draft,
             "issue": self._issue,
             "pay": self._pay,
             "recover": panel.recover,
+            "review_ledger": panel.confirm_ledger_review,
             "reverse": self._reverse,
         }
 
@@ -92,6 +142,7 @@ class CashierForm:
         self.inputs["method"].set(PaymentMethod.CASH.value)
         self._button(payment, 1, 1, "pay", "Pay", actions)
         self._button(payment, 1, 2, "recover", "Check payment status", actions, span=2)
+        self._button(payment, 1, 2, "review_ledger", "Confirm ledger review", actions, span=2)
 
         reversal = self._section("Reverse a payment", 4)
         ttk.Label(reversal, text="Payment receipt").grid(row=0, column=0, sticky="w")
@@ -185,6 +236,16 @@ class CashierForm:
             self.inputs["receipt"].set(receipts[-1] if receipts else "")
         for name, button in self.buttons.items():
             button.state(["!disabled" if name in enabled else "disabled"])
+        shown, hidden = (
+            ("review_ledger", "recover")
+            if "review_ledger" in enabled
+            else (
+                "recover",
+                "review_ledger",
+            )
+        )
+        self.buttons[hidden].grid_remove()
+        self.buttons[shown].grid()
         self.status.set(message)
 
     def confirm(self, title: str, message: str) -> bool:
@@ -251,13 +312,36 @@ def payable(invoice: InvoicePresentation) -> bool:
     return invoice.settlement in {SettlementStatus.UNPAID, SettlementStatus.PARTIAL}
 
 
-def invoice_actions(invoice: InvoicePresentation, receipts: tuple[str, ...]) -> set[str]:
+def payment_held(invoice: InvoicePresentation, reviewed_version: int | None) -> bool:
+    """Require ledger review before payment on a revision with unreviewed activity."""
+    return (
+        invoice.status == InvoiceStatus.ISSUED
+        and payable(invoice)
+        and invoice.version > ISSUED_VERSION
+        and invoice.version != reviewed_version
+    )
+
+
+def invoice_actions(
+    invoice: InvoicePresentation, receipts: tuple[str, ...], *, held: bool
+) -> set[str]:
     """Show the action appropriate to the authorized invoice state."""
     if invoice.status == InvoiceStatus.DRAFT:
         return {"issue"}
     if invoice.status != InvoiceStatus.ISSUED:
         return set()
-    actions = {"pay"} if payable(invoice) else set()
+    actions = {"review_ledger"} if held else {"pay"} if payable(invoice) else set()
     if receipts:
         actions.add("reverse")
     return actions
+
+
+def ledger_review_message(invoice: InvoicePresentation) -> str:
+    """Ask the cashier to attest to a completed review in the approved ledger."""
+    return (
+        f"Invoice {invoice.number or invoice.invoice_id}\n\n"
+        "This screen cannot identify an earlier payment without its original reference. "
+        "Check the approved ledger or ask an authorized ledger operator.\n\n"
+        "Have you verified the earlier activity and resolved any uncertain payments "
+        "for this invoice in the approved ledger?"
+    )

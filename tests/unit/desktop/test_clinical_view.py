@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import tkinter as tk
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -271,6 +272,9 @@ def test_tkinter_clinical_view_rendering_and_callbacks(monkeypatch: pytest.Monke
         root.update_idletasks()
     finally:
         root.destroy()
+        # Destroying Tk widgets leaves Python cycles through their parent and widget attributes.
+        # Collect those cycles on the Tk thread before a later desktop worker can collect them.
+        gc.collect()
 
 
 def test_clinical_view_headless_toolkit_fallback(monkeypatch: pytest.MonkeyPatch) -> None:

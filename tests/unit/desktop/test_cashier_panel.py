@@ -86,7 +86,7 @@ def _issued(panel: CashierPanel, host: Host) -> UUID:
     _invoke(panel, "issue")
     host.jobs.drain()
     invoice_id = host.current().invoice_id
-    assert invoice_id is not None
+    assert isinstance(invoice_id, UUID)
     assert panel._model.presentation is not None
     assert panel._model.presentation.status == "ISSUED"
     return invoice_id
@@ -355,7 +355,9 @@ def test_conflict_refreshes_before_an_explicit_new_payment(patch: pytest.MonkeyP
     assert panel._form.inputs["amount"].get() == "100.00"
     assert len(transport.state.payments) == 1
     assert panel._model.presentation and panel._model.presentation.outstanding == "600.00 DZD"
-    _invoke(panel, "pay")
+    assert not _enabled(panel, "pay")
+    _invoke(panel, "review_ledger")
+    _pay(panel, "100.00")
     host.jobs.drain()
     peer.refresh(None)
     peer_host.jobs.drain()
@@ -377,10 +379,19 @@ def test_reversal_is_separate_confirmed_and_bounded(patch: pytest.MonkeyPatch) -
     panel.reverse(UUID(primary_receipt), Decimal("100"), "Synthetic reason")
     assert not host.jobs.waiting
     _set(panel, "reversal", "100")
-    _set(panel, "reason", "Synthetic reason")
+    _set(panel, "reason", "  Synthetic reason  ")
     _invoke(panel, "reverse")
     host.jobs.drain()
-    assert confirmations[-1] == ("Confirm reversal", "Reverse 100.00 DZD?")
+    receipt = panel._form.inputs["receipt"].get()
+    assert confirmations[-1] == (
+        "Confirm reversal",
+        f"Reverse 100.00 DZD?\n\nReceipt {receipt}\nReason: Synthetic reason",
+    )
+    reversal_request = next(r for r in transport.requests if r.path.endswith("/reversals"))
+    assert reversal_request.body == {
+        "amount": {"amount": "100.00", "currency": "DZD"},
+        "reason": "Synthetic reason",
+    }
     _set(panel, "reversal", "300.01")
     _set(panel, "reason", "Synthetic correction")
     _invoke(panel, "reverse")
@@ -416,18 +427,17 @@ def test_stale_callbacks_and_idempotent_close(patch: pytest.MonkeyPatch, change:
     job = host.jobs.waiting.pop()
     late: Callable[[], None] = job.run()
     frame = cast("Widget", panel._form.frame)
-    assert host.session is not None
     if change == "selection":
         host.select(VISIT)
         host.select(Selection(invoice_id=invoice_id))
     elif change == "sign-out":
         host.sign_out()
     elif change == "clinic":
-        host.session = replace(
-            host.session, principal=replace(principal(), clinic_id=UUID(int=876))
+        host.adapter.session = replace(
+            host.adapter.session, principal=replace(principal(), clinic_id=UUID(int=876))
         )
     else:
-        host.session = replace(host.session, epoch=2)
+        host.adapter.session = replace(host.adapter.session, epoch=2)
     late()
     assert job.cancelled or change in {"clinic", "epoch"}
     assert panel._model.presentation is None
@@ -452,7 +462,7 @@ def test_signout_during_payment_and_expired_auth(patch: pytest.MonkeyPatch) -> N
     expired, other, _, _ = _setup(patch, Selection(invoice_id=invoice_id), transport=transport)
     transport.actor = None
     other.jobs.drain()
-    assert other.expirations == 1 and other.session is None
+    assert other.expirations == 1 and other.signed_out
     assert expired._model.presentation is None
 
 
