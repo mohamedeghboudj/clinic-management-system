@@ -12,6 +12,7 @@ from aiohttp import web
 
 from clinic_management.api.people import patient_routes
 from clinic_management.api.platform import CORRELATION, PRINCIPAL, Resolver
+from clinic_management.api.references import reference_routes
 from clinic_management.api.scheduling_routes import HttpRequest, SchedulingHTTP, scheduling_routes
 from clinic_management.application.people import PatientService
 from clinic_management.application.ports.visit_transaction import VisitTransaction
@@ -43,6 +44,7 @@ from clinic_management.infrastructure.persistence.people import (
     PostgresStaffRepository,
 )
 from clinic_management.infrastructure.persistence.postgres import Database, Session, database
+from clinic_management.infrastructure.persistence.references import PostgresReferences
 from clinic_management.infrastructure.persistence.scheduling_repo import (
     PostgresAppointmentRepository,
     PostgresSchedulingResources,
@@ -146,6 +148,7 @@ def compose(runtime: Database, identity: Resolver) -> FeatureAdapters:
         scheduling = scheduling_routes(SchedulingHTTP(workflow=bookings), _schedule_route)
         return (
             *patient_routes(patients),
+            *reference_routes(PostgresReferences(runtime)),
             *cast(tuple[web.RouteDef, ...], scheduling),
             *connected.routes(transactions),
         )

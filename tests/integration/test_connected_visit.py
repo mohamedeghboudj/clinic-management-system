@@ -7,13 +7,14 @@ import json
 import os
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from uuid import UUID, uuid4
 
 import jwt
 import psycopg
 import pytest
 from aiohttp import ClientSession, web
-from aiohttp.test_utils import TestServer
+from aiohttp.test_utils import BaseTestServer, TestServer
 from cryptography.hazmat.primitives.asymmetric import ec
 from psycopg import sql
 
@@ -152,6 +153,63 @@ def _application() -> tuple[web.Application, Callable[[UUID], str]]:
     return application(os.environ, compose(runtime, identity)), token
 
 
+async def _request(
+    client: ClientSession,
+    server: BaseTestServer,
+    path: str,
+    body: dict[str, object] | None = None,
+    version: int | None = None,
+    command: UUID | None = None,
+) -> dict[str, object]:
+    """Drive the same HTTP contract as the desktop clients."""
+    extra = {"Idempotency-Key": str(command or uuid4())}
+    if version is not None:
+        extra["If-Match"] = f'"{version}"'
+    async with client.request(
+        "GET" if body is None else "POST",
+        server.make_url("/api/v1" + path),
+        json=body,
+        headers=extra,
+    ) as response:
+        data: dict[str, object] = await response.json()
+        assert response.status == 200, (
+            path,
+            response.status,
+            data.get("code"),
+            data.get("message_key"),
+        )
+        return data
+
+
+async def _bill(
+    client: ClientSession, server: BaseTestServer, patient: object, visit: object, service: UUID
+) -> None:
+    """Verify the payment receipt and the separate operator-facing ledger."""
+    request = partial(_request, client, server)
+    invoice = await request(
+        "/invoices",
+        {"patient_id": patient, "consultation_id": visit, "service_ids": [str(service)]},
+    )
+    bill = invoice["resource_id"]
+    issued = await request(f"/invoices/{bill}/issue", {"due_on": "2030-01-08"}, 0)
+    pay = {"amount": {"amount": "400.00", "currency": "DZD"}, "method": "CASH"}
+    command = uuid4()
+    version = int(str(issued["resource_version"]))
+    path = f"/invoices/{bill}/payments"
+    paid = await request(path, dict(pay), version, command)
+    assert paid == await request(path, dict(pay), version, command)
+    assert paid == await request(f"/commands/{command}")
+    ledger = await request(path)
+    assert ledger["can_record"] is True and ledger["can_reverse"] is False
+    entries = ledger["items"]
+    assert isinstance(entries, list) and len(entries) == 1
+    assert entries[0]["payment_id"] == paid["resource_id"]
+    assert entries[0]["remaining"] == "400.00"
+    assert "idempotency_key" not in entries[0]
+    balance = await request(f"/invoices/{bill}/balance")
+    assert balance["outstanding"] == {"amount": "600.00", "currency": "DZD"}
+
+
 async def _visit(
     clinic: UUID, doctor: UUID, room: UUID, actor: UUID, service: UUID, office: UUID
 ) -> None:
@@ -159,32 +217,7 @@ async def _visit(
     app, token = _application()
     headers = {"Authorization": f"Bearer {token(office)}", "X-Clinic-ID": str(clinic)}
     async with TestServer(app) as server, ClientSession(headers=headers) as client:
-
-        async def request(
-            path: str,
-            body: dict[str, object] | None = None,
-            version: int | None = None,
-            command: UUID | None = None,
-        ) -> dict[str, object]:
-            """Drive the same HTTP contract as the desktop clients."""
-            extra = {"Idempotency-Key": str(command or uuid4())}
-            if version is not None:
-                extra["If-Match"] = f'"{version}"'
-            async with client.request(
-                "GET" if body is None else "POST",
-                server.make_url("/api/v1" + path),
-                json=body,
-                headers=extra,
-            ) as response:
-                data: dict[str, object] = await response.json()
-                assert response.status == 200, (
-                    path,
-                    response.status,
-                    data.get("code"),
-                    data.get("message_key"),
-                )
-                return data
-
+        request = partial(_request, client, server)
         me = await request("/me")
         assert me["clinic_id"] == str(clinic) and me["roles"] == ["SECRETARY"]
         async with client.get(
@@ -214,30 +247,32 @@ async def _visit(
         assert (await request("/me"))["roles"] == ["DOCTOR"]
         async with client.get(server.make_url(f"/api/v1/commands/{booking['key']}")) as other:
             assert other.status == 404
+        context_path = f"/appointments/{appointment}/context"
+        context = await request(context_path)
+        assert context == {
+            "appointment_id": appointment,
+            "patient_id": patient,
+            "consultation_id": None,
+            "status": "CHECKED_IN",
+        }
         draft = await request(
             "/consultations", {"appointment_id": appointment, "note": "Synthetic note"}
         )
         visit = draft["resource_id"]
+        assert (await request(context_path))["consultation_id"] == visit
         await request(f"/consultations/{visit}/finalize", {}, 0)
         client.headers["Authorization"] = headers["Authorization"]
         async with client.get(server.make_url(f"/api/v1/consultations/{visit}")) as forbidden:
             assert forbidden.status in {403, 404}
             assert "Synthetic note" not in await forbidden.text()
-        invoice = await request(
-            "/invoices",
-            {"patient_id": patient, "consultation_id": visit, "service_ids": [str(service)]},
-        )
-        bill = invoice["resource_id"]
-        issued = await request(f"/invoices/{bill}/issue", {"due_on": "2030-01-08"}, 0)
-        pay = {"amount": {"amount": "400.00", "currency": "DZD"}, "method": "CASH"}
-        command = uuid4()
-        version = int(str(issued["resource_version"]))
-        path = f"/invoices/{bill}/payments"
-        paid = await request(path, dict(pay), version, command)
-        assert paid == await request(path, dict(pay), version, command)
-        assert paid == await request(f"/commands/{command}")
-        balance = await request(f"/invoices/{bill}/balance")
-        assert balance["outstanding"] == {"amount": "600.00", "currency": "DZD"}
+        async with client.get(server.make_url("/api/v1" + context_path)) as missing:
+            assert missing.status == 404
+        assert await request(f"/consultations/{visit}/billing-context") == {
+            "appointment_id": appointment,
+            "patient_id": patient,
+            "consultation_id": visit,
+        }
+        await _bill(client, server, patient, visit, service)
 
 
 @pytest.mark.integration
