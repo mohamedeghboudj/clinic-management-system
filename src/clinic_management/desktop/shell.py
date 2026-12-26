@@ -32,8 +32,8 @@ PUBLIC = (
     "SUPABASE_PUBLISHABLE_KEY",
 )
 _AREAS = {
-    "patients": {Role.SECRETARY, Role.NURSE, Role.MANAGER, Role.OWNER},
-    "scheduling": {Role.SECRETARY, Role.DOCTOR, Role.NURSE, Role.MANAGER},
+    "patients": {Role.SECRETARY, Role.NURSE},
+    "scheduling": {Role.SECRETARY, Role.DOCTOR, Role.NURSE},
     "clinical": {Role.DOCTOR},
     "billing": {Role.SECRETARY, Role.MANAGER, Role.OWNER},
 }

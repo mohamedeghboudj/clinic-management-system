@@ -31,6 +31,31 @@ def _shell(worker: Mock, login: Mock, feature: Mock) -> DesktopShell:
         )
 
 
+@pytest.mark.parametrize(
+    ("role", "areas"),
+    [
+        (Role.MANAGER, ["billing"]),
+        (Role.OWNER, ["billing"]),
+        (Role.SECRETARY, ["patients", "scheduling", "billing"]),
+        (Role.NURSE, ["patients", "scheduling"]),
+        (Role.DOCTOR, ["scheduling", "clinical"]),
+    ],
+)
+def test_workspace_matches_demo_roles(role: Role, areas: list[str]) -> None:
+    """Keep unsupported sections out of the menu even with all panels installed."""
+    worker, feature = Mock(spec=DesktopJobs), Mock()
+    shell = _shell(worker, Mock(), feature)
+    shell.factories["patients"] = feature
+    session = synthetic_session(role=role)
+    shell.start()
+    worker.submit.call_args.args[1](session.client.session)
+    shell.activate(session.principal, session.client)
+    signed_in = shell.window.signed_in
+    assert isinstance(signed_in, Mock)
+    assert signed_in.call_args.args[1] == areas
+    shell.close()
+
+
 def test_session_replacement_and_navigation() -> None:
     """Invalidate the old subscription before activation, even on repeated login."""
     worker, login, feature = Mock(spec=DesktopJobs), Mock(), Mock()
