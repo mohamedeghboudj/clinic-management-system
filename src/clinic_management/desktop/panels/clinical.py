@@ -13,14 +13,17 @@ from clinic_management.desktop.clients.clinical import ClinicalApiClient
 from clinic_management.desktop.panels._clinical_actions import (
     add_rx_from_widgets,
     amend_selected_entry,
+    break_widget_cycles,
     build_panel_callbacks,
+    collect_widget_nodes,
     confirm_and_finalize,
     confirm_billing_handoff,
-    fetch_encounter_and_lists,
-    fetch_patient_lists,
+    dispatch_open_visit,
+    dispatch_selection_load,
     issue_prescription_action,
     open_selected_history_entry,
     refresh_workspace,
+    save_visit_draft,
     start_visit_consultation,
     sync_panel_widgets,
 )
@@ -29,8 +32,6 @@ from clinic_management.desktop.panels._clinical_dispatch import (
     EpochGuardedViewPort,
     PanelJobTracker,
     apply_panel_state,
-    break_widget_cycles,
-    collect_widget_nodes,
     default_confirm,
     run_panel_failure,
     same_encounter_selection,
@@ -64,6 +65,7 @@ class ClinicalPanel:
         self.host = host
         self.epoch = host.session.epoch
         self.visit_token = 0
+        self.note_edit_seq = 0
         self.closed = False
         self._confirm = confirm or default_confirm
         self._shown_once = False
@@ -98,6 +100,11 @@ class ClinicalPanel:
     def state(self) -> ClinicalViewState:
         """Expose latest immutable presenter view state."""
         return self._presenter.state
+
+    @property
+    def session_expired(self) -> bool:
+        """Expose whether this mounted session received HTTP 401 expiry."""
+        return self._session_expired
 
     def _focus_filter(self, _event: object = None) -> str:
         """Focus the active history and service filter box."""
@@ -136,7 +143,7 @@ class ClinicalPanel:
 
     def show(self, value: SelectionLike) -> None:
         """Apply shared selection changes without triggering unrequested writes."""
-        if self.closed:
+        if self.closed or self._session_expired:
             return
         current = self._presenter.state
         if self._shown_once and same_encounter_selection(current, value):
@@ -147,61 +154,32 @@ class ClinicalPanel:
         self._cancel_all_jobs()
         self.visit_token += 1
         self._selected_history_id = None
-        self._presenter.reset_context(
-            patient_id=value.patient_id,
-            appointment_id=value.appointment_id,
-            status_key="clinical.ui.loading" if value.patient_id else "clinical.ui.idle",
+        dispatch_selection_load(
+            self.widgets,
+            self._presenter,
+            value,
+            submit_read=self._submit_read,
+            sync_view=lambda r: self.sync_panel_view(None, clear=True, reset=r),
         )
-        self.widgets.clear_all(self._presenter.state)
-        self._presenter.set_selected_services(value.service_ids)
         if value.patient_id is None:
-            return
-        if value.consultation_id is not None:
-            self._load_context_with_consultation(
-                value.patient_id, value.appointment_id, value.consultation_id
-            )
-        elif value.appointment_id is not None:
-            self.open_visit(value.appointment_id, value.patient_id)
-        else:
-            self._submit_read(lambda: fetch_patient_lists(self._presenter, value.patient_id))
-
-    def _load_context_with_consultation(
-        self, patient_id: UUID, appointment_id: UUID | None, consultation_id: UUID
-    ) -> None:
-        """Fetch consultation and validate encounter consistency before loading history."""
-        if appointment_id is None:
-            self.sync_panel_view(
-                None, clear=True, reset=("clinical.ui.context_mismatch", "CONTEXT_MISMATCH")
-            )
-            return
-        self.widgets.set_status("[Refreshing…] Loading consultation and history", "info")
-        self._submit_read(
-            lambda: fetch_encounter_and_lists(
-                self._presenter, patient_id, appointment_id, consultation_id
-            )
-        )
+            self._refresh_chrome()
 
     def _is_same_visit(self, epoch: int, visit_token: int) -> bool:
         """Return True when panel, session epoch and visit token match an earlier snapshot."""
         return (
             not self.closed
+            and not self._session_expired
             and self.host.session.epoch == epoch
             and (self.epoch, self.visit_token) == (epoch, visit_token)
         )
 
     def open_visit(self, appointment_id: UUID, patient_id: UUID) -> None:
         """Prepare the panel for a checked-in appointment without creating a draft yet."""
-        if self.closed:
-            return
-        self.visit_token += 1
-        self._presenter.reset_context(
-            patient_id=patient_id,
-            appointment_id=appointment_id,
-            status_key="clinical.ui.appointment_ready",
-        )
-        self.widgets.clear_all(self._presenter.state)
-        self.widgets.set_status("[Refreshing…] Loading patient history and services", "info")
-        self._submit_read(lambda: fetch_patient_lists(self._presenter, patient_id))
+        if not self.closed and not self._session_expired:
+            self.visit_token += 1
+            dispatch_open_visit(
+                self.widgets, self._presenter, appointment_id, patient_id, self._submit_read
+            )
 
     def _on_start_clicked(self) -> None:
         """Handle deliberate Start Consultation click with inline text validation."""
@@ -209,25 +187,17 @@ class ClinicalPanel:
 
     def start(self, note: str) -> None:
         """Create a consultation deliberately for the active checked-in appointment."""
-        if not self.closed and not self._command_in_flight:
+        if not self.closed and not self._session_expired and not self._command_in_flight:
             start_visit_consultation(self.widgets, self._presenter, note, self._run_write)
 
     def save(self, note: str) -> None:
         """Save draft note at the observed version; preserve local edits on conflict."""
-        if self.closed or self._command_in_flight:
-            return
-        if self._presenter.state.consultation is None:
-            self.start(note)
-            return
-        if not note.strip():
-            self.widgets.set_status("[! Error] Clinical note cannot be blank", "error")
-            self.view_frame.note_text.focus_set()
-            return
-        self._run_write("[Saving…] Saving draft note", lambda: self._presenter.save_draft(note))
+        if not self.closed and not self._session_expired and not self._command_in_flight:
+            save_visit_draft(self.widgets, self._presenter, note, self.start, self._run_write)
 
     def finalize(self) -> None:
         """Finalize saved draft consultation only after explicit current confirmation."""
-        if self.closed or self._command_in_flight:
+        if self.closed or self._session_expired or self._command_in_flight:
             return
         obs_epoch, obs_visit = self.epoch, self.visit_token
         confirm_and_finalize(
@@ -245,24 +215,26 @@ class ClinicalPanel:
 
     def reload(self) -> None:
         """Reload authoritative consultation state from the server."""
-        if self.closed:
+        if self.closed or self._session_expired:
             return
         cons = self._presenter.state.consultation
         if cons is None:
             return
         self.widgets.set_status("[Refreshing…] Reloading consultation from server", "info")
-        self._submit_read(lambda: self._presenter.load_consultation(cons.consultation_id))
+        self._submit_read(
+            lambda: self._presenter.load_consultation(cons.consultation_id), preserve_draft=False
+        )
 
     def _compare_conflict(self) -> None:
         """Fetch latest server note for side-by-side comparison while keeping unsaved draft."""
-        if self.closed or self._presenter.state.consultation is None:
+        if self.closed or self._session_expired or self._presenter.state.consultation is None:
             return
         self.widgets.set_status("[Refreshing…] Fetching server version for comparison", "info")
         self._submit_read(self._presenter.inspect_server_conflict)
 
     def _on_note_edited(self) -> None:
         """Track dirty draft state without rewriting widget text or stealing cursor."""
-        if self.closed:
+        if self.closed or self._session_expired:
             return
         cons = self._presenter.state.consultation
         if cons is None or cons.status is not ConsultationStatus.DRAFT:
@@ -270,6 +242,7 @@ class ClinicalPanel:
         current_text = self.view_frame.note_text.get("1.0", "end-1c")
         if current_text != self._presenter.state.local_note:
             was_dirty = self._presenter.state.dirty
+            self.note_edit_seq += 1
             self._presenter.state = replace(
                 self._presenter.state, local_note=current_text, dirty=True
             )
@@ -278,29 +251,29 @@ class ClinicalPanel:
 
     def _add_rx_item(self) -> None:
         """Validate prescription builder fields and append an ordered item."""
-        if not self.closed:
+        if not self.closed and not self._session_expired:
             add_rx_from_widgets(self.widgets, self._presenter)
 
     def _remove_rx_item(self) -> None:
         """Remove currently selected draft medication line."""
         selection = selected_indices(self.view_frame.rx_list)
-        if selection:
+        if not self.closed and not self._session_expired and selection:
             self._presenter.remove_prescription_item(selection[0])
 
     def _move_rx_item(self, delta: int) -> None:
         """Reorder selected prescription line up or down."""
         selection = selected_indices(self.view_frame.rx_list)
-        if selection:
+        if not self.closed and not self._session_expired and selection:
             self._presenter.move_prescription_item(selection[0], delta=delta)
 
     def _issue_rx(self) -> None:
         """Confirm and issue ordered prescription items for the active consultation."""
-        if not self.closed and not self._command_in_flight:
+        if not self.closed and not self._session_expired and not self._command_in_flight:
             issue_prescription_action(self.widgets, self._presenter, self._confirm, self._run_write)
 
     def _open_selected_history(self) -> None:
         """Load original immutable entry and chronological corrections for selected row."""
-        if not self.closed:
+        if not self.closed and not self._session_expired:
             chosen = open_selected_history_entry(
                 self.widgets,
                 self._visible_history,
@@ -312,7 +285,7 @@ class ClinicalPanel:
 
     def _amend_entry(self, reason: str, replacement_content: str) -> None:
         """Confirm and append an immutable clinical correction."""
-        if not self.closed and not self._command_in_flight:
+        if not self.closed and not self._session_expired and not self._command_in_flight:
             amend_selected_entry(
                 self.widgets,
                 self._presenter,
@@ -325,7 +298,7 @@ class ClinicalPanel:
 
     def _confirm_services_for_billing(self) -> None:
         """Publish encounter IDs and distinct confirmed service UUIDs without clinical text."""
-        if self.closed:
+        if self.closed or self._session_expired:
             return
         obs_epoch, obs_visit = self.epoch, self.visit_token
         confirm_billing_handoff(
@@ -341,13 +314,13 @@ class ClinicalPanel:
 
     def refresh(self, hint: ChangeHint | None) -> None:
         """Refetch permitted clinical views on hint or reconnect without creating visits."""
-        if not self.closed and self.host.session.epoch == self.epoch:
+        if not self.closed and not self._session_expired and self.host.session.epoch == self.epoch:
             refresh_workspace(
                 self.widgets,
                 self._presenter,
                 hint,
                 self._submit_read,
-                is_active=lambda: not self.closed,
+                is_active=lambda: not self.closed and not self._session_expired,
             )
 
     def _submit_read(
@@ -355,20 +328,29 @@ class ClinicalPanel:
         work: Callable[[], Awaitable[object]],
         *,
         on_complete: Callable[[str], None] | None = None,
+        preserve_draft: bool = True,
     ) -> None:
         """Submit non-mutating async read tracked by epoch and visit token."""
+        if self.closed or self._session_expired:
+            return
         exp_epoch, exp_visit = self.epoch, self.visit_token
 
         def _done(result: object) -> None:
             """Complete read on Tk if epoch and visit match."""
-            if not self.closed and self.host.session.epoch == exp_epoch:
+            if (
+                not self.closed
+                and not self._session_expired
+                and self.host.session.epoch == exp_epoch
+            ):
                 if self.visit_token == exp_visit and on_complete and isinstance(result, str):
                     on_complete(result)
 
-        self._submit_tracked(exp_epoch, exp_visit, work, _done)
+        self._submit_tracked(exp_epoch, exp_visit, work, _done, preserve_draft=preserve_draft)
 
     def _run_write(self, pending_label: str, work: Callable[[], Awaitable[object]]) -> None:
         """Guard a write command against duplicate submissions until completion."""
+        if self.closed or self._session_expired:
+            return
         self._command_in_flight = True
         self.widgets.set_write_controls(
             self._presenter.state, enabled=False, selected_history_id=self._selected_history_id
@@ -379,7 +361,11 @@ class ClinicalPanel:
         def _done(_result: object = None) -> None:
             """Restore command availability once write completes on Tk."""
             self._command_in_flight = False
-            if not self.closed and self.host.session.epoch == exp_epoch:
+            if (
+                not self.closed
+                and not self._session_expired
+                and self.host.session.epoch == exp_epoch
+            ):
                 self._refresh_chrome()
 
         self._submit_tracked(exp_epoch, exp_visit, work, _done)
@@ -390,8 +376,11 @@ class ClinicalPanel:
         exp_visit: int,
         work: Callable[[], Awaitable[object]],
         on_done: Callable[[object], None],
+        *,
+        preserve_draft: bool = False,
     ) -> None:
         """Schedule guarded async work releasing command lock safely on errors."""
+        obs_edit_seq = self.note_edit_seq
 
         def _on_err(code: str | Exception) -> None:
             """Restore controls and display safe recovery status."""
@@ -405,6 +394,8 @@ class ClinicalPanel:
             work=work,
             on_done=on_done,
             on_error=_on_err,
+            edit_seq=obs_edit_seq,
+            preserve_draft=preserve_draft,
         )
 
     def _cancel_all_jobs(self) -> None:
@@ -413,11 +404,18 @@ class ClinicalPanel:
         self._command_in_flight = False
 
     def mark_expired(self) -> bool:
-        """Record first expiration on Tk; return True only on first transition."""
+        """Record first expiration on Tk and return True only on first transition."""
         if self._session_expired:
             return False
         self._session_expired = True
         return True
+
+    def preserve_local_draft(self, next_state: ClinicalViewState) -> ClinicalViewState:
+        """Merge newer Tk draft onto ``next_state`` and synchronize presenter state."""
+        cur = self._presenter.state
+        merged = replace(next_state, local_note=cur.local_note, dirty=True)
+        self._presenter.state = merged
+        return merged
 
     def sync_panel_view(
         self,
@@ -440,10 +438,23 @@ class ClinicalPanel:
         )
 
     def apply_state(
-        self, state: ClinicalViewState, *, expected_epoch: int, expected_visit: int
+        self,
+        state: ClinicalViewState,
+        *,
+        expected_epoch: int,
+        expected_visit: int,
+        expected_edit_seq: int = 0,
+        preserve_draft: bool = False,
     ) -> None:
         """Update Tk widgets on the main thread when epoch and visit are still current."""
-        apply_panel_state(self, state, expected_epoch=expected_epoch, expected_visit=expected_visit)
+        apply_panel_state(
+            self,
+            state,
+            expected_epoch=expected_epoch,
+            expected_visit=expected_visit,
+            expected_edit_seq=expected_edit_seq,
+            preserve_draft=preserve_draft,
+        )
 
     def _refresh_chrome(self) -> None:
         """Sync header, status banner, conflict box and write controls."""

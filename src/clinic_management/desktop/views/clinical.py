@@ -4,12 +4,37 @@ from __future__ import annotations
 
 import tkinter as tk
 from collections.abc import Callable
+from contextlib import suppress
 from decimal import Decimal
 from tkinter import ttk
 
 from clinic_management.application.contracts.visit import EntryHistory, ServiceSnapshot
 from clinic_management.desktop.presenters.clinical import ClinicalViewState
 from clinic_management.domain.clinical.prescription import PrescriptionItem
+
+
+def _unset_tk_var(var: object) -> None:
+    """Safely unset one Tcl variable and clear its interpreter link on the Tk thread."""
+    state = vars(var)
+    interp, name = state.get("_tk"), state.get("_name")
+    if interp is not None and isinstance(name, str):
+        with suppress(Exception):
+            if interp.getboolean(interp.call("info", "exists", name)):
+                interp.globalunsetvar(name)
+            for cmd in state.get("_tclCommands") or ():
+                interp.deletecommand(cmd)
+    state["_tclCommands"] = None
+    state["_tk"] = None
+
+
+def release_tk_variables(*variables: object) -> None:
+    """Unset owned Tcl variables on the Tk thread so worker-thread GC never touches Tcl."""
+    var_cls = getattr(tk, "Variable", None)
+    if not isinstance(var_cls, type):
+        return
+    for var in variables:
+        if isinstance(var, var_cls):
+            _unset_tk_var(var)
 
 
 def format_prescription_line(index: int, item: PrescriptionItem) -> str:
@@ -138,6 +163,16 @@ class ClinicalViewFrame(ttk.Frame):
         """Forward amendment reason and replacement text to the presenter callback."""
         if self._on_amend is not None:
             self._on_amend(self.reason_var.get(), self.replacement_text.get())
+
+    def destroy(self) -> None:
+        """Detach callbacks and Tcl variables on the Tk thread before destroying widgets."""
+        self._on_save_note = None
+        self._on_finalize = None
+        self._on_reload = None
+        self._on_issue_prescription = None
+        self._on_amend = None
+        release_tk_variables(self.status_var, self.conflict_var, self.meta_var, self.reason_var)
+        super().destroy()
 
     def render(self, state: ClinicalViewState) -> None:
         """Update all visible desktop widgets from an immutable ``ClinicalViewState``."""

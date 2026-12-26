@@ -310,7 +310,11 @@ def test_finalize_paste_conflict_double_click_and_amendment() -> None:
             nt = panel.view_frame.note_text
             assert nt.bind("<<Paste>>") and nt.bind("<<Cut>>")
             _step(host, lambda: host.select(_Sel(PATIENT_ID, APPT_ID)))
+            panel.set_responsive_width(1200)
             _step(host, lambda: panel.start("Draft v0"))
+            nt.insert("end", " + paste")
+            nt.event_generate("<<Paste>>")
+            nt.update()
             tx.forced_next_error = ConflictError(code="STALE_VERSION", message_key="clinical.stale")
             _step(host, lambda: panel.save("Conflicting draft"))
             assert (
@@ -462,12 +466,9 @@ def test_handoff_publishes_created_consultation_id_and_handles_string_errors() -
         try:
             inv_id = uuid4()
             host._sel = _Sel(patient_id=PATIENT_ID, appointment_id=APPT_ID, invoice_id=inv_id)
-            panel.show(host.current())
-            host.jobs.drain()
-            panel.start("Ready for billing handoff")
-            host.jobs.drain()
-            panel.finalize()
-            host.jobs.drain()
+            _step(host, lambda: panel.show(host.current()))
+            _step(host, lambda: panel.start("Ready for billing handoff"))
+            _step(host, panel.finalize)
             cons_id = panel.state.consultation.consultation_id  # type: ignore[union-attr]
             svc_id = panel.state.services[0].service_id
             panel.widgets.services_list.selection_set(0)
@@ -477,20 +478,12 @@ def test_handoff_publishes_created_consultation_id_and_handles_string_errors() -
             panel._confirm = lambda _t, _m: True
             panel.widgets.confirm_services_btn.invoke()
             pub = host.current()
-            assert (
-                pub.patient_id,
-                pub.appointment_id,
-                pub.consultation_id,
-                pub.service_ids,
-                pub.invoice_id,
-            ) == (PATIENT_ID, APPT_ID, cons_id, (svc_id,), None)
+            assert pub == _Sel(PATIENT_ID, APPT_ID, cons_id, (svc_id,), None)
             calls_before = len(tx.calls)
-            panel.show(pub)
-            host.jobs.drain()
+            _step(host, lambda: panel.show(pub))
             assert len(tx.calls) == calls_before
             tx.forced_str_error = "UNAVAILABLE"
-            panel.refresh(None)
-            host.jobs.drain()
+            _step(host, lambda: panel.refresh(None))
             status = panel.widgets.status_var.get().lower()
             assert "str" not in status and ("unavailable" in status or "retry" in status)
         finally:

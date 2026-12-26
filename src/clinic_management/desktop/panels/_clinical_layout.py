@@ -11,21 +11,23 @@ from uuid import UUID
 
 from clinic_management.application.contracts.clinical import ClinicalEntrySummary
 from clinic_management.application.contracts.visit import ServiceSnapshot
-from clinic_management.desktop.panels._clinical_dispatch import (
-    release_tk_variables,
-    release_widget_tree,
-)
+from clinic_management.desktop.panels._clinical_dispatch import release_widget_tree
 from clinic_management.desktop.panels._clinical_helpers import (
     BASE_UNIT,
     PANEL_PADDING,
     PrescriptionFormValues,
+    configure_amend_and_conflict_controls,
     configure_clinical_styles,
+    configure_rx_controls,
     describe_clinical_state,
-    format_history_row,
+    filter_clinical_side_lists,
     status_style_name,
 )
 from clinic_management.desktop.presenters.clinical import ClinicalViewState
-from clinic_management.desktop.views.clinical import ClinicalViewFrame, format_service_line
+from clinic_management.desktop.views.clinical import (
+    ClinicalViewFrame,
+    release_tk_variables,
+)
 from clinic_management.domain.shared.errors import ValidationError
 
 
@@ -171,40 +173,38 @@ class ClinicalWidgets:
         unsaved = state.dirty or (cons is not None and state.local_note != cons.note)
         can_finalize = enabled and state.note_editable and not unsaved
         self.view_frame.finalize_btn.configure(state="normal" if can_finalize else "disabled")
-        can_rx = enabled and cons is not None and bool(state.prescription_items)
-        self.view_frame.issue_rx_btn.configure(state="normal" if can_rx else "disabled")
-        has_entry = state.entry_history is not None or selected_history_id is not None
-        self.view_frame.amend_btn.configure(
-            state="normal" if (enabled and has_entry) else "disabled"
+        configure_rx_controls(
+            can_edit=enabled and not blocked and cons is not None,
+            item_count=len(state.prescription_items),
+            entries=self.rx_entries,
+            add_btn=self.add_rx_btn,
+            remove_btn=self.remove_rx_btn,
+            up_btn=self.up_rx_btn,
+            down_btn=self.down_rx_btn,
+            issue_btn=self.view_frame.issue_rx_btn,
         )
-        self.compare_btn.configure(
-            state="normal" if (enabled and state.stale_conflict) else "disabled"
+        configure_amend_and_conflict_controls(
+            state,
+            enabled=enabled,
+            blocked=blocked,
+            selected_history_id=selected_history_id,
+            amend_btn=self.view_frame.amend_btn,
+            replacement_entry=self.view_frame.replacement_text,
+            compare_btn=self.compare_btn,
         )
 
     def filter_lists(
         self, state: ClinicalViewState
     ) -> tuple[tuple[ClinicalEntrySummary, ...], tuple[ServiceSnapshot, ...]]:
         """Filter patient history and active services without mutating clinical notes."""
-        term = self.filter_var.get().strip().lower()
-        all_history = state.history.items if state.history else ()
-        vis_hist = tuple(
-            row for row in all_history if not term or term in format_history_row(row).lower()
+        return filter_clinical_side_lists(
+            state, self.filter_var.get().strip().lower(), self.history_list, self.services_list
         )
-        self.history_list.delete(0, "end")
-        for row in vis_hist:
-            self.history_list.insert("end", format_history_row(row))
-
-        vis_svcs = tuple(
-            svc for svc in state.services if not term or term in format_service_line(svc).lower()
-        )
-        self.services_list.delete(0, "end")
-        for svc in vis_svcs:
-            self.services_list.insert("end", format_service_line(svc))
-        return vis_hist, vis_svcs
 
     def clear_forms(self) -> None:
         """Clear transient correction, prescription and conflict form inputs."""
         self.view_frame.reason_var.set("")
+        self.view_frame.replacement_text.configure(state="normal")
         self.view_frame.replacement_text.delete(0, "end")
         self.clear_rx_form()
         self.conflict_snapshot.configure(state="normal")
@@ -299,12 +299,7 @@ class ClinicalWidgets:
         self.rx_entries.clear()
 
 
-def _build_rx_builder(
-    parent: ttk.Frame,
-    callbacks: LayoutCallbacks,
-    *,
-    row: int = 7,
-) -> tuple[
+type _RxBuildResult = tuple[
     dict[str, ttk.Entry],
     dict[str, tk.StringVar],
     tk.StringVar,
@@ -312,7 +307,15 @@ def _build_rx_builder(
     ttk.Button,
     ttk.Button,
     ttk.Button,
-]:
+]
+
+
+def _build_rx_builder(
+    parent: ttk.Frame,
+    callbacks: LayoutCallbacks,
+    *,
+    row: int = 7,
+) -> _RxBuildResult:
     """Construct persistent labeled inputs and ordering buttons for prescriptions."""
     box = ttk.LabelFrame(parent, text="Prescription Line Builder", padding=BASE_UNIT)
     box.grid(row=row, column=0, sticky="ew", pady=(BASE_UNIT, 0))

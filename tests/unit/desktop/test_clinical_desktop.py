@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import cast
@@ -369,15 +370,19 @@ def test_clinical_dispatch_guards_and_error_extraction() -> None:
         epoch=1,
         visit_token=2,
         closed=False,
+        session_expired=False,
+        note_edit_seq=0,
+        state=clean_state,
         host=SimpleNamespace(
             session=SimpleNamespace(epoch=1),
             jobs=SimpleNamespace(post=lambda cb: posts.append(cb)),
             expire=lambda: None,
         ),
-        apply_state=lambda s, expected_epoch, expected_visit: calls.append(
+        apply_state=lambda s, expected_epoch, expected_visit, **_k: calls.append(
             ("apply", expected_epoch == 1, expected_visit, s)
         ),
         mark_expired=lambda: (not expired_flag[0], expired_flag.__setitem__(0, True))[0],
+        preserve_local_draft=lambda s: replace(s, local_note="preserved", dirty=True),
         sync_panel_view=lambda s, *, clear, reset=None, status=None: calls.append(
             ("sync", clear, reset, status)
         ),

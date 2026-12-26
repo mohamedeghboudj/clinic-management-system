@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import tkinter as tk
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from contextvars import ContextVar, Token
@@ -21,6 +20,7 @@ from clinic_management.desktop.presenters.clinical import ClinicalViewState
 from clinic_management.domain.clinical.enums import ConsultationStatus
 
 _JOB_ORIGIN: ContextVar[tuple[int, int] | None] = ContextVar("clinical_job_origin", default=None)
+_DRAFT_GUARD: ContextVar[tuple[int, bool] | None] = ContextVar("clinical_draft_guard", default=None)
 
 
 def bind_job_origin(epoch: int, visit_token: int) -> Token[tuple[int, int] | None]:
@@ -103,51 +103,6 @@ def _detach_view_callbacks(view_frame: object) -> None:
     ):
         if hasattr(view_frame, attr):
             setattr(view_frame, attr, None)
-
-
-def _unset_tk_var(var: tk.Variable) -> None:
-    """Safely unset one Tcl variable and clear its interpreter link on the Tk thread."""
-    state = vars(var)
-    interp, name = state.get("_tk"), state.get("_name")
-    if interp is not None and isinstance(name, str):
-        with suppress(Exception):
-            if interp.getboolean(interp.call("info", "exists", name)):
-                interp.globalunsetvar(name)
-            for cmd in state.get("_tclCommands") or ():
-                interp.deletecommand(cmd)
-    state["_tclCommands"] = None
-    state["_tk"] = None
-
-
-def release_tk_variables(*variables: object) -> None:
-    """Unset owned Tcl variables on the Tk thread so worker-thread GC never touches Tcl."""
-    for var in variables:
-        if isinstance(var, tk.Variable):
-            _unset_tk_var(var)
-
-
-def collect_widget_nodes(root_widget: object) -> list[object]:
-    """Collect descendant widgets before ``destroy`` clears child mappings."""
-    stack = [root_widget]
-    nodes: list[object] = []
-    while stack:
-        node = stack.pop()
-        nodes.append(node)
-        children = getattr(node, "children", None)
-        if isinstance(children, dict):
-            stack.extend(children.values())
-    return nodes
-
-
-def break_widget_cycles(nodes: list[object], root_widget: object) -> None:
-    """Break Tk child/master reference cycles after destroy so Variables collect at once."""
-    for node in nodes:
-        children = getattr(node, "children", None)
-        if isinstance(children, dict):
-            children.clear()
-        if node is not root_widget and hasattr(node, "master"):
-            with suppress(Exception):
-                node.master = None
 
 
 def release_widget_tree(
@@ -287,15 +242,19 @@ class PanelJobTracker:
         work: Callable[[], Awaitable[object]],
         on_done: Callable[[object], None],
         on_error: Callable[[str | Exception], None],
+        edit_seq: int = 0,
+        preserve_draft: bool = False,
     ) -> None:
         """Capture job identity on entry so delayed responses never acquire a new visit."""
 
         async def _guarded() -> object:
             """Execute coroutine bound to the submission epoch and visit token."""
             token = bind_job_origin(epoch, visit_token)
+            draft_tok = _DRAFT_GUARD.set((edit_seq, preserve_draft))
             try:
                 return await work()
             finally:
+                _DRAFT_GUARD.reset(draft_tok)
                 reset_job_origin(token)
 
         self.submit(jobs, _guarded, on_done, on_error)
@@ -335,6 +294,11 @@ class _GuardedPanelTarget(Protocol):
         ...
 
     @property
+    def session_expired(self) -> bool:
+        """Return whether session expiration locked the panel."""
+        ...
+
+    @property
     def host(self) -> HostLike:
         """Return host."""
         ...
@@ -345,6 +309,8 @@ class _GuardedPanelTarget(Protocol):
         *,
         expected_epoch: int,
         expected_visit: int,
+        expected_edit_seq: int = 0,
+        preserve_draft: bool = False,
     ) -> None:
         """Apply state on Tk thread."""
         ...
@@ -364,24 +330,26 @@ class EpochGuardedViewPort:
     def is_current(self) -> bool:
         """Check captured job identity against active panel, session epoch and visit token."""
         panel = self._panel
-        if panel is None or panel.closed or panel.host.session.epoch != panel.epoch:
+        if (
+            panel is None
+            or panel.closed
+            or panel.session_expired
+            or panel.host.session.epoch != panel.epoch
+        ):
             return False
         origin = current_job_origin()
-        if origin is None:
-            return True
-        return origin == (panel.epoch, panel.visit_token)
+        return True if origin is None else origin == (panel.epoch, panel.visit_token)
 
     def render(self, state: ClinicalViewState) -> None:
         """Schedule widget update on Tk only if epoch and visit remain current."""
         panel = self._panel
-        if panel is None:
+        if panel is None or panel.closed or panel.session_expired:
             return
         origin = current_job_origin()
         if origin is not None:
             expected_epoch, expected_visit = origin
             if (
-                panel.closed
-                or panel.host.session.epoch != expected_epoch
+                panel.host.session.epoch != expected_epoch
                 or expected_epoch != panel.epoch
                 or expected_visit != panel.visit_token
             ):
@@ -389,27 +357,33 @@ class EpochGuardedViewPort:
         else:
             expected_epoch = panel.epoch
             expected_visit = panel.visit_token
+        expected_edit_seq, preserve_draft = _DRAFT_GUARD.get() or (0, False)
 
         def _apply() -> None:
             """Apply state on Tk if panel, epoch and active visit still match."""
             target = self._panel
             if target is not None:
                 target.apply_state(
-                    state, expected_epoch=expected_epoch, expected_visit=expected_visit
+                    state,
+                    expected_epoch=expected_epoch,
+                    expected_visit=expected_visit,
+                    expected_edit_seq=expected_edit_seq,
+                    preserve_draft=preserve_draft,
                 )
 
         panel.host.jobs.post(_apply)
 
 
 def run_panel_failure(
-    panel: _FailureTarget,
-    error: str | Exception,
-    *,
-    exp_epoch: int,
-    exp_visit: int,
+    panel: _FailureTarget, error: str | Exception, *, exp_epoch: int, exp_visit: int
 ) -> None:
     """Apply safe worker failure code to presenter, widgets and host expiry."""
-    if panel.closed or panel.host.session.epoch != exp_epoch or exp_epoch != panel.epoch:
+    if (
+        panel.closed
+        or panel.session_expired
+        or panel.host.session.epoch != exp_epoch
+        or exp_epoch != panel.epoch
+    ):
         return
     code = _extract_failure_code(error)
     if code == "UNAUTHENTICATED":
@@ -451,6 +425,25 @@ class _FailureTarget(Protocol):
         """Record first expiration on Tk; return True only on first transition."""
         ...
 
+    @property
+    def session_expired(self) -> bool:
+        """Return whether session expiration locked the panel."""
+        ...
+
+    @property
+    def note_edit_seq(self) -> int:
+        """Return monotonic Tk editor mutation count."""
+        ...
+
+    @property
+    def state(self) -> ClinicalViewState:
+        """Return latest presenter view state."""
+        ...
+
+    def preserve_local_draft(self, next_state: ClinicalViewState) -> ClinicalViewState:
+        """Merge newer Tk draft onto ``next_state`` and update presenter state."""
+        ...
+
     def sync_panel_view(
         self,
         state: ClinicalViewState | None,
@@ -469,9 +462,16 @@ def apply_panel_state(
     *,
     expected_epoch: int,
     expected_visit: int,
+    expected_edit_seq: int = 0,
+    preserve_draft: bool = False,
 ) -> None:
     """Update Tk widgets when epoch and visit match; expire at most once on 401."""
-    if panel.closed or panel.host.session.epoch != expected_epoch or expected_epoch != panel.epoch:
+    if (
+        panel.closed
+        or panel.session_expired
+        or panel.host.session.epoch != expected_epoch
+        or expected_epoch != panel.epoch
+    ):
         return
     if state.error_code == "UNAUTHENTICATED":
         if panel.mark_expired():
@@ -480,4 +480,12 @@ def apply_panel_state(
         return
     if panel.visit_token != expected_visit:
         return
-    panel.sync_panel_view(state, clear=state.error_code in DENIED_OR_UNAVAILABLE_CODES)
+    next_state = state
+    if (
+        preserve_draft
+        and panel.state.dirty
+        and panel.note_edit_seq != expected_edit_seq
+        and state.error_code not in DENIED_OR_UNAVAILABLE_CODES
+    ):
+        next_state = panel.preserve_local_draft(state)
+    panel.sync_panel_view(next_state, clear=next_state.error_code in DENIED_OR_UNAVAILABLE_CODES)

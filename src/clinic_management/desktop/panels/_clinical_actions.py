@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import replace
 from typing import Protocol
 from uuid import UUID
@@ -383,3 +384,94 @@ def issue_prescription_action(
     count = len(presenter.state.prescription_items)
     if confirm("Issue Prescription", f"Issue prescription with {count} item(s)?"):
         run_write("[Saving…] Issuing prescription", presenter.issue_prescription)
+
+
+def collect_widget_nodes(root_widget: object) -> list[object]:
+    """Collect descendant widgets before ``destroy`` clears child mappings."""
+    stack = [root_widget]
+    nodes: list[object] = []
+    while stack:
+        node = stack.pop()
+        nodes.append(node)
+        children = getattr(node, "children", None)
+        if isinstance(children, dict):
+            stack.extend(children.values())
+    return nodes
+
+
+def break_widget_cycles(nodes: list[object], root_widget: object) -> None:
+    """Break Tk child/master reference cycles after destroy so Variables collect at once."""
+    for node in nodes:
+        children = getattr(node, "children", None)
+        if isinstance(children, dict):
+            children.clear()
+        if node is not root_widget and hasattr(node, "master"):
+            with suppress(Exception):
+                node.master = None
+
+
+def dispatch_open_visit(
+    widgets: ClinicalWidgets,
+    presenter: ClinicalPresenter,
+    appointment_id: UUID,
+    patient_id: UUID,
+    submit_read: Callable[[Callable[[], Awaitable[object]]], None],
+) -> None:
+    """Prepare checked-in appointment view and fetch lists without creating a draft."""
+    presenter.reset_context(
+        patient_id=patient_id,
+        appointment_id=appointment_id,
+        status_key="clinical.ui.appointment_ready",
+    )
+    widgets.clear_all(presenter.state)
+    widgets.set_status("[Refreshing…] Loading patient history and services", "info")
+    submit_read(lambda: fetch_patient_lists(presenter, patient_id))
+
+
+def dispatch_selection_load(
+    widgets: ClinicalWidgets,
+    presenter: ClinicalPresenter,
+    value: SelectionLike,
+    *,
+    submit_read: Callable[[Callable[[], Awaitable[object]]], None],
+    sync_view: Callable[[tuple[str, str]], None],
+) -> None:
+    """Load selected consultation/visit/patient read path cleanly after context reset."""
+    presenter.reset_context(
+        patient_id=value.patient_id,
+        appointment_id=value.appointment_id,
+        status_key="clinical.ui.loading" if value.patient_id else "clinical.ui.idle",
+    )
+    widgets.clear_all(presenter.state)
+    presenter.set_selected_services(value.service_ids)
+    if value.patient_id is None:
+        return
+    pid, appt_id, cid = value.patient_id, value.appointment_id, value.consultation_id
+    if cid is not None:
+        if appt_id is None:
+            sync_view(("clinical.ui.context_mismatch", "CONTEXT_MISMATCH"))
+            return
+        widgets.set_status("[Refreshing…] Loading consultation and history", "info")
+        submit_read(lambda: fetch_encounter_and_lists(presenter, pid, appt_id, cid))
+    elif appt_id is not None:
+        dispatch_open_visit(widgets, presenter, appt_id, pid, submit_read)
+    else:
+        submit_read(lambda: fetch_patient_lists(presenter, pid))
+
+
+def save_visit_draft(
+    widgets: ClinicalWidgets,
+    presenter: ClinicalPresenter,
+    note: str,
+    start_fn: Callable[[str], None],
+    run_write: Callable[[str, Callable[[], Awaitable[object]]], None],
+) -> None:
+    """Save current consultation draft note or trigger deliberate start when unstarted."""
+    if presenter.state.consultation is None:
+        start_fn(note)
+        return
+    if not note.strip():
+        widgets.set_status("[! Error] Clinical note cannot be blank", "error")
+        widgets.view_frame.note_text.focus_set()
+        return
+    run_write("[Saving…] Saving draft note", lambda: presenter.save_draft(note))

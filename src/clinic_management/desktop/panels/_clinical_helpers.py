@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import tkinter as tk
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from tkinter import ttk
 from typing import Literal, Protocol, cast
 from uuid import UUID
 
 from clinic_management.application.contracts.clinical import ClinicalEntrySummary
-from clinic_management.application.contracts.visit import ChangeHint
+from clinic_management.application.contracts.visit import ChangeHint, ServiceSnapshot
 from clinic_management.desktop.clients.clinical import JsonTransport
 from clinic_management.desktop.presenters.clinical import ClinicalViewState
+from clinic_management.desktop.views.clinical import format_service_line
 from clinic_management.domain.access.principal import Principal
 from clinic_management.domain.clinical.enums import ConsultationStatus
 from clinic_management.domain.clinical.medication import Medication
@@ -398,3 +399,80 @@ def validate_issue_rx_preconditions(state: ClinicalViewState) -> str | None:
     if state.consultation is None or not state.prescription_items:
         return "[! Error] Load a visit and add at least one item"
     return None
+
+
+def configure_rx_controls(
+    *,
+    can_edit: bool,
+    item_count: int,
+    entries: Mapping[str, object],
+    add_btn: object,
+    remove_btn: object,
+    up_btn: object,
+    down_btn: object,
+    issue_btn: object,
+) -> None:
+    """Enable or disable prescription builder inputs and actions consistently."""
+    rx_state = "normal" if can_edit else "disabled"
+    for widget in (*entries.values(), add_btn):
+        cfg = getattr(widget, "configure", None)
+        if callable(cfg):
+            cfg(state=rx_state)
+    has_items = can_edit and item_count > 0
+    can_reorder = can_edit and item_count > 1
+    for widget, active in (
+        (remove_btn, has_items),
+        (issue_btn, has_items),
+        (up_btn, can_reorder),
+        (down_btn, can_reorder),
+    ):
+        cfg = getattr(widget, "configure", None)
+        if callable(cfg):
+            cfg(state="normal" if active else "disabled")
+
+
+def configure_amend_and_conflict_controls(
+    state: ClinicalViewState,
+    *,
+    enabled: bool,
+    blocked: bool,
+    selected_history_id: UUID | None,
+    amend_btn: object,
+    replacement_entry: object,
+    compare_btn: object,
+) -> None:
+    """Configure correction inputs, amendment button and conflict compare button."""
+    has_entry = state.entry_history is not None or selected_history_id is not None
+    amend_state = "normal" if (enabled and not blocked and has_entry) else "disabled"
+    for widget in (amend_btn, replacement_entry):
+        cfg = getattr(widget, "configure", None)
+        if callable(cfg):
+            cfg(state=amend_state)
+    cfg_cmp = getattr(compare_btn, "configure", None)
+    if callable(cfg_cmp):
+        cfg_cmp(state="normal" if (enabled and state.stale_conflict) else "disabled")
+
+
+def filter_clinical_side_lists(
+    state: ClinicalViewState, term: str, history_list: object, services_list: object
+) -> tuple[tuple[ClinicalEntrySummary, ...], tuple[ServiceSnapshot, ...]]:
+    """Filter patient history and active services into side listboxes cleanly."""
+    vis_hist = tuple(
+        row
+        for row in (state.history.items if state.history else ())
+        if not term or term in format_history_row(row).lower()
+    )
+    vis_svcs = tuple(
+        svc for svc in state.services if not term or term in format_service_line(svc).lower()
+    )
+    for lb, rows in (
+        (history_list, tuple(format_history_row(r) for r in vis_hist)),
+        (services_list, tuple(format_service_line(s) for s in vis_svcs)),
+    ):
+        delete = getattr(lb, "delete", None)
+        insert = getattr(lb, "insert", None)
+        if callable(delete) and callable(insert):
+            delete(0, "end")
+            for label in rows:
+                insert("end", label)
+    return vis_hist, vis_svcs
