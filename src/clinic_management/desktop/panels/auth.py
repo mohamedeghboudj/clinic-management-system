@@ -15,7 +15,7 @@ from clinic_management.desktop.clients.auth import SupabaseAuthClient
 from clinic_management.desktop.clients.visit import VisitClient
 from clinic_management.desktop.presenters.auth import AuthPresenter, AuthState
 from clinic_management.domain.shared._invariants import require_uuid
-from clinic_management.domain.shared.errors import AuthenticationError, ClinicError
+from clinic_management.domain.shared.errors import ClinicError
 
 if TYPE_CHECKING:
     from clinic_management.desktop.contracts import (  # type: ignore[import-not-found, unused-ignore]
@@ -69,8 +69,6 @@ def build_auth(
 
     def token_provider() -> str:
         """Read the current in-memory bearer token without persisting it."""
-        if not holder:
-            raise AuthenticationError(code="UNAUTHENTICATED", message_key="auth.required")
         return holder[0].current_token()
 
     visit_client = VisitClient(

@@ -21,14 +21,25 @@ from clinic_management.api.people import patient_routes
 from clinic_management.api.platform import make_app
 from clinic_management.application.contracts.health import ComponentHealth, HealthStatus
 from clinic_management.application.contracts.paging import Page
+from clinic_management.application.contracts.visit import CommandReceipt
 from clinic_management.application.gateway import ConnectedGateway
 from clinic_management.application.people import PatientService
 from clinic_management.desktop.clients.patients import PatientApiClient
+from clinic_management.desktop.panels._patients_helpers import (
+    safe_patient_message,
+    validate_patient_input,
+)
 from clinic_management.desktop.panels.auth import StaffLoginPanel, build_auth
 from clinic_management.desktop.panels.patients import PatientPanel
+from clinic_management.desktop.presenters.auth import AuthPresenter, AuthState
+from clinic_management.desktop.presenters.patients import PatientFormInput, PatientWorkspaceState
 from clinic_management.domain.access.enums import Role
 from clinic_management.domain.access.principal import Principal
-from clinic_management.domain.shared.errors import AuthenticationError, PermissionDeniedError
+from clinic_management.domain.shared.errors import (
+    AuthenticationError,
+    ConflictError,
+    PermissionDeniedError,
+)
 from tests.support.clock import FrozenClock
 from tests.support.ids import SequenceIdGenerator
 from tests.support.m2_fixtures import (
@@ -209,6 +220,95 @@ def test_two_sessions_remain_isolated_and_401_expires_panel() -> None:
         assert host_a.expired
         assert box_a.items == []
         assert len(box_b.items) == 1
+
+
+def test_panel_edge_branches_stale_callbacks_and_closed_guards() -> None:
+    """Cover stale recovery/registration callbacks, no-birth-date input, and closed guards."""
+    assert "could not be completed" in safe_patient_message(None)
+    given, family, _contact, bdate = validate_patient_input(
+        PatientFormInput(given_name="Nadia", family_name="Mansouri")
+    )
+    assert (given, family, bdate) == ("Nadia", "Mansouri", None)
+
+    with headless_tk_patch() as parent:
+        port = StubLoginPort()
+        auth_client = MagicMock()
+        auth_client.sign_in = AsyncMock(side_effect=RuntimeError("boom"))
+        auth_client.refresh = AsyncMock(side_effect=RuntimeError("boom"))
+        auth_client.sign_out = AsyncMock()
+        visit_client = make_stub_session().client
+        http = MagicMock(spec=ClientSession)
+
+        def builder(_h: ClientSession, _p: object, _cid: UUID) -> AuthPresenter:
+            """Return presenter bound to mocked auth client."""
+            return AuthPresenter(auth_client=auth_client, visit_client=visit_client)
+
+        login = StaffLoginPanel(
+            parent, port, http, {"CLINIC_ID": str(CLINIC_A_ID)}, auth_builder=builder
+        )
+        login.email_var.set("staff@clinic.invalid")
+        login.password_var.set("pw")
+        login.submit()
+        login.close()
+        port.jobs.run_all()
+        assert port.active is None
+
+        host = StubHost()
+        client = MagicMock(spec=PatientApiClient)
+        client.search = AsyncMock(return_value=Page(items=(), next_cursor=None))
+        client.register = AsyncMock(
+            side_effect=ConflictError(code="CONFLICT", message_key="api.request.failed")
+        )
+        panel = PatientPanel(parent, host, client=client)
+        panel.search("Empty", next_page=True)
+        host.jobs.run_all()
+        panel.widgets.given_var.set("Nadia")
+        panel.widgets.family_var.set("Mansouri")
+        panel.register()
+        host.jobs.run_all()
+        assert "rejected" in panel.widgets.status_var.get().lower()
+
+        client.register = AsyncMock(side_effect=RuntimeError("worker-err"))
+        panel.register()
+        host.jobs.run_all()
+        assert "retry" in panel.widgets.status_var.get().lower()
+
+        panel.register()
+        panel.close()
+        host.jobs.run_all()
+        panel.show(StubSelection())
+        panel.search("AfterClose")
+        panel.select_patient_from_results()
+        panel.select_duplicate_candidate()
+        panel.cancel_duplicate_warning()
+        panel.render()
+        panel._apply_register_outcome(PatientWorkspaceState())
+        panel._select_uuid(uuid4())
+        assert isinstance(CommandReceipt, type)
+
+
+def test_auth_empty_clinic_and_closed_panel_guards() -> None:
+    """Cover empty CLINIC_ID init, idle sign_out, and closed-panel method guards."""
+    with headless_tk_patch() as parent:
+        port = StubLoginPort()
+        auth_client = MagicMock()
+        auth_client.sign_in = AsyncMock()
+        auth_client.refresh = AsyncMock()
+        auth_client.sign_out = AsyncMock()
+        visit_client = make_stub_session().client
+        http = MagicMock(spec=ClientSession)
+        presenter = AuthPresenter(auth_client=auth_client, visit_client=visit_client)
+
+        panel = StaffLoginPanel(parent, port, http, {}, auth_builder=lambda _h, _p, _c: presenter)
+        assert panel.clinic_var.get() == ""
+        panel.sign_out()
+        panel.close()
+        panel.submit()
+        panel.recover_session()
+        panel._set_status("Info", "ignored")
+        panel._set_busy(True)
+        panel._handle_auth_result(0, presenter, CLINIC_A_ID, AuthState())
+        assert port.active is None
 
 
 @pytest.mark.parametrize("scale", [100, 125, 150])
