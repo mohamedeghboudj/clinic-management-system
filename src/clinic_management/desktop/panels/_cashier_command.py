@@ -9,20 +9,25 @@ from datetime import date
 from decimal import Decimal
 from enum import StrEnum
 from functools import partial
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 from clinic_management.application.contracts.visit import ChangeHint, CommandReceipt
-from clinic_management.desktop.clients.billing import BillingClient, RecoveryState, decode_receipt
+from clinic_management.desktop.clients.billing import BillingClient, decode_receipt
+from clinic_management.desktop.clients.visit import PRIOR_WRITE_UNCERTAIN
 from clinic_management.desktop.presenters.billing import InvoicePresentation
-from clinic_management.desktop.views.billing import BillingView
 from clinic_management.domain.shared.errors import (
     AuthenticationError,
+    ClinicError,
     ConflictError,
     DependencyUnavailableError,
     NotFoundError,
     PermissionDeniedError,
     ValidationError,
 )
+
+if TYPE_CHECKING:
+    from clinic_management.desktop.contracts import Jobs  # type: ignore[import-not-found, unused-ignore]
 
 
 class Failure(StrEnum):
@@ -45,17 +50,83 @@ async def resolve[T](work: Callable[[], Awaitable[T]]) -> T | Failure:
     except (PermissionDeniedError, NotFoundError) as error:
         return (
             Failure.DENIED_UNRESOLVED
-            if error.message_key == "command.outcome.denied"
+            if error.message_key == "command.outcome.denied" or _prior_write_uncertain(error)
             else Failure.DENIED
         )
-    except ConflictError:
-        return Failure.CONFLICT
+    except ConflictError as error:
+        return Failure.UNAVAILABLE if _prior_write_uncertain(error) else Failure.CONFLICT
     except DependencyUnavailableError:
         return Failure.UNAVAILABLE
     except ValidationError as error:
         return (
-            Failure.UNAVAILABLE if error.message_key == "api.response.invalid" else Failure.INVALID
+            Failure.UNAVAILABLE
+            if error.message_key == "api.response.invalid" or _prior_write_uncertain(error)
+            else Failure.INVALID
         )
+
+
+def _prior_write_uncertain(error: ClinicError) -> bool:
+    """Keep a lost write unresolved even when its replay returned a definitive error."""
+    return error.safe_details.get(PRIOR_WRITE_UNCERTAIN) == "true"
+
+
+class CashierWork:
+    """Own one worker wait and coalesce refreshes for the current cashier selection."""
+
+    def __init__(
+        self, jobs: Jobs, current: Callable[[], bool], refresh: Callable[[bool], None]
+    ) -> None:
+        """Bind the host queue and its current selection guard."""
+        self._jobs, self._current, self._refresh = jobs, current, refresh
+        self._ticket: object | None = None
+        self._cancel: Callable[[], None] | None = None
+        self.refresh_queued: bool | None = None
+
+    @property
+    def busy(self) -> bool:
+        """Report whether the active selection has an in-flight job."""
+        return self._ticket is not None
+
+    def stop(self) -> None:
+        """Invalidate completions before cancelling the old local wait."""
+        cancel, self._cancel = self._cancel, None
+        self._ticket = self.refresh_queued = None
+        if cancel is not None:
+            cancel()
+
+    def submit[T](
+        self,
+        work: Callable[[], Awaitable[T]],
+        done: Callable[[T], None],
+        failed: Callable[[Failure], None],
+        loading: Callable[[], None],
+    ) -> None:
+        """Publish only the current job and drain a queued refresh when idle."""
+        ticket = self._ticket = object()
+        loading()
+
+        def received(result: T | Failure) -> None:
+            """Deliver a typed result to the same session and selection that started it."""
+            if not self._current() or self._ticket is not ticket:
+                return
+            self._ticket = self._cancel = None
+            if isinstance(result, Failure):
+                failed(result)
+            else:
+                done(result)
+            if self.refresh_queued is not None and not self.busy and self._current():
+                reconnect, self.refresh_queued = self.refresh_queued, None
+                self._refresh(reconnect)
+
+        def worker_failed(_code: str) -> None:
+            """Report a worker failure without any transport or payload details."""
+            received(Failure.UNAVAILABLE)
+
+        cancel: Callable[[], None] = self._jobs.submit(
+            partial(resolve, work), received, worker_failed
+        )
+        if self._ticket is ticket:
+            self._cancel = cancel
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +212,15 @@ class CashierCommand:
         """Decode the original acknowledgement or VisitClient's same-key replay."""
         return decode_receipt(await self.send())
 
+    def success_message(self) -> str:
+        """Describe the effect after its receipt and invoice have been verified."""
+        return {
+            "draft": "Draft created.",
+            "issue": "Invoice issued.",
+            "pay": f"Payment confirmed for {self.amount} DZD.",
+            "reverse": "Payment reversal confirmed.",
+        }[self.operation]
+
     def matches(self, receipt: CommandReceipt) -> bool:
         """Check key, operation and target version from the server receipt."""
         return (
@@ -150,19 +230,6 @@ class CashierCommand:
             and (self.operation != "issue" or receipt.resource_id == self.invoice_id)
             and receipt.resource_id.int != 0
         )
-
-
-async def recover_payment(
-    client: BillingClient, view: BillingView, command: CashierCommand, invoice_id: UUID, locale: str
-) -> tuple[CommandReceipt, InvoicePresentation] | None:
-    """Reuse bounded payment recovery and format only its authorized result."""
-    result = await client.recover_payment(key=command.key, invoice_id=invoice_id)
-    if result.state is not RecoveryState.COMPLETED:
-        return None
-    receipt, summary, balance = result.receipt, result.summary, result.balance
-    if receipt is None or summary is None or balance is None or not command.matches(receipt):
-        return None
-    return receipt, view.present(invoice_id, summary, balance, locale=locale)
 
 
 def parse_amount(value: str) -> Decimal:
@@ -180,7 +247,7 @@ def amount_text(value: Decimal) -> str:
     return f"{value:.2f}"
 
 
-def valid_draft_references(visit: tuple[UUID, UUID], services: tuple[UUID, ...]) -> bool:
+def valid_draft_references(visit: tuple[UUID, ...], services: tuple[UUID, ...]) -> bool:
     """Check identifier shape and uniqueness before sending the selected references."""
     return (
         bool(services)

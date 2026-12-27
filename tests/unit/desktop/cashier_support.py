@@ -39,7 +39,8 @@ from tests.support.billing_fixtures import CLINIC_ID, CONSULTATION_ID, FIXED_TIM
 from tests.support.billing_workflow import WorkflowFactory, WorkflowState
 from tests.support.clock import FrozenClock
 from tests.support.ids import SequenceIdGenerator
-from tests.unit.application.test_billing_workflow import policy, principal
+from tests.unit.application.test_billing_workflow import principal
+from tests.unit.desktop.cashier_references import ReferenceResponses, workstation_policy
 
 if TYPE_CHECKING:
     from clinic_management.desktop.contracts import (  # type: ignore[import-not-found, unused-ignore]
@@ -290,27 +291,29 @@ class Transport:
         self.state = WorkflowState()
         self.catalogue = Catalogue()
         self.actor: Principal | None = principal()
+        self.workstations: dict[str, Principal] = {}
         self.requests: list[Request] = []
         self.worker_threads: set[int] = set()
         self.payment_loss: int | None = None
+        self.replay_rejection: int | None = None
+        self._lost_payment_key: str | None = None
         self.hide_receipts = False
         self.deny_receipts = False
         self.bad_receipt: str | None = None
         self.offline_balance = False
         self.ui_thread = get_ident()
         ids = SequenceIdGenerator(tuple(UUID(int=value) for value in range(100, 450)))
-        access = policy(
-            *(
-                permissions
-                if permissions is not None
-                else (
-                    Permission.BILLING_READ,
-                    Permission.BILLING_WRITE,
-                    Permission.PAYMENT_RECORD,
-                    Permission.PAYMENT_REVERSE,
-                )
+        access = workstation_policy(
+            permissions
+            if permissions is not None
+            else (
+                Permission.BILLING_READ,
+                Permission.BILLING_WRITE,
+                Permission.PAYMENT_RECORD,
+                Permission.PAYMENT_REVERSE,
             )
         )
+        self.references = ReferenceResponses(self.state, access)
         self.transactions = WorkflowFactory(self.state, self.catalogue)
         self.visibility = BillingVisibility(self.transactions, access)
         self.api = BillingApi(
@@ -332,12 +335,22 @@ class Transport:
         return receipt
 
     def request(
-        self, method: str, url: str, *, headers: Mapping[str, str], data: bytes | None, **_: object
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str],
+        data: bytes | None,
+        params: dict[str, str],
+        **_: object,
     ) -> Response:
         """Dispatch normal HTTP and simulate a lost response just after payment commit."""
         assert get_ident() != self.ui_thread
         self.worker_threads.add(get_ident())
         path = urlsplit(url).path
+        actor = self.workstations.get(headers["Authorization"], self.actor)
+        if method == "GET" and path.endswith(("/payments", "/billing-context")):
+            return Response(self.references.request(actor, path, params))
         body = json.loads(data) if data is not None else None
         self.requests.append(
             Request(method, path, headers.get("Idempotency-Key"), headers.get("If-Match"), body)
@@ -346,16 +359,30 @@ class Transport:
             raise ClientConnectionError("Synthetic balance outage")
         if self.deny_receipts and "/commands/" in path:
             return Response(ApiResponse(403, {}, {}))
-        result = self.api.handle(method, path, principal=self.actor, headers=headers, body=body)
+        if (
+            self.replay_rejection
+            and self._lost_payment_key == headers.get("Idempotency-Key")
+            and method == "POST"
+        ):
+            return Response(ApiResponse(self.replay_rejection, {}, {}))
+        result = self.api.handle(method, path, principal=actor, headers=headers, body=body)
         if self.payment_loss is not None and result.status == 200 and path.endswith("/payments"):
             status, self.payment_loss = self.payment_loss, None
+            self._lost_payment_key = headers.get("Idempotency-Key")
             if status == 0:
                 raise ClientConnectionError("Synthetic post-commit response loss")
             return Response(replace(result, status=status, body={}))
         return Response(result)
 
-    def client(self, *, clinic_id: UUID = CLINIC_ID, attempts: int = 1) -> VisitClient:
+    def client(
+        self, *, clinic_id: UUID = CLINIC_ID, attempts: int = 1, actor: Principal | None = None
+    ) -> VisitClient:
         """Wrap the fake HTTP session with the real VisitClient and retry policy."""
+        token = "synthetic-cashier"
+        if actor is not None:
+            token = f"synthetic-workstation-{len(self.workstations) + 1}"
+            self.workstations["Bearer " + token] = actor
+            clinic_id = actor.clinic_id
         return VisitClient(
             settings=DesktopSettings(
                 api_base_url="https://cashier.invalid/api/v1",
@@ -363,7 +390,7 @@ class Transport:
                 locale="en_US",
             ),
             session=cast("ClientSession", self),
-            token=lambda: "synthetic-cashier",
+            token=lambda: token,
             clinic_id=clinic_id,
             retry=RetryPolicy(max_attempts=attempts, base_delay_seconds=0.001),
         )
@@ -410,6 +437,9 @@ class Widget:
 
     def configure(self, **_: object) -> None:
         """Accept new selector values."""
+
+    def bind(self, _event: str, _callback: Callable[..., None]) -> None:
+        """Accept a selector's Tk callback binding."""
 
     def state(self, flags: list[str]) -> None:
         """Record whether action dispatch is available."""

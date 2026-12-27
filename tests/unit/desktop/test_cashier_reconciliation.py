@@ -110,12 +110,12 @@ def test_reopen_requires_ledger_review_and_a_separate_intent(
     assert reopened._model.presentation and reopened._model.presentation.outstanding == "600.00 DZD"
     assert _enabled(reopened, "review_ledger") and not _enabled(reopened, "recover")
     assert not _enabled(reopened, "pay") and "approved ledger" in reopened._form.status.get()
-    assert not reopened._form.inputs["receipt"].get()
+    assert reopened._form.inputs["receipt"].get() == str(next(iter(transport.state.payments)))
     reopened.pay(Decimal("400"), "CASH")
 
     def cancel(_title: str, message: str, **options: object) -> bool:
         """Check the authorized-ledger prompt and leave the hold in place."""
-        assert "approved ledger" in message and "cannot identify" in message
+        assert "approved ledger" in message and "still uncertain" in message
         assert options["default"] == messagebox.NO
         return False
 

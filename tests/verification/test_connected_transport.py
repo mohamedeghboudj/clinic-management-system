@@ -1,6 +1,7 @@
 """Exercise the real HTTP and WebSocket transports on two independent client sessions."""
 
 import asyncio
+import json
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -23,7 +24,7 @@ from clinic_management.application.contracts.visit import ChangeHint, CommandRec
 from clinic_management.application.gateway import ConnectedGateway
 from clinic_management.application.retry import RetryPolicy
 from clinic_management.config.desktop import DesktopSettings
-from clinic_management.desktop.clients.visit import VisitClient
+from clinic_management.desktop.clients.visit import PRIOR_WRITE_UNCERTAIN, VisitClient
 from clinic_management.domain.access.principal import Principal
 from clinic_management.domain.shared.errors import (
     AuthenticationError,
@@ -219,6 +220,73 @@ def test_event_reconnect_exhaustion() -> None:
                 assert listen.await_count == 2
                 listen.side_effect = None
                 await client.subscribe(Mock(), Mock())
+
+    asyncio.run(verify())
+
+
+@pytest.mark.parametrize("status,error_type", [(403, PermissionDeniedError), (404, NotFoundError)])
+@pytest.mark.parametrize("prior_loss", [False, True])
+def test_final_write_denial_is_distinct_from_receipt_denial(
+    status: int, error_type: type[PermissionDeniedError | NotFoundError], prior_loss: bool
+) -> None:
+    """Classify the last send independently and retain uncertainty only after loss."""
+
+    async def verify() -> None:
+        """Use the real HTTP client and inspect the immutable retry request."""
+        key = uuid4()
+        payload: dict[str, object] = {"amount": "400.00"}
+        trace: list[tuple[str, str, bytes, str | None, str | None]] = []
+
+        async def respond(request: web.Request) -> web.Response:
+            """Lose one write response, hide its receipt and then deny replay."""
+            trace.append(
+                (
+                    request.method,
+                    request.path,
+                    await request.read(),
+                    request.headers.get("Idempotency-Key"),
+                    request.headers.get("If-Match"),
+                )
+            )
+            if request.method == "GET":
+                return web.Response(status=404)
+            if prior_loss and len(trace) == 1:
+                payload["amount"] = "999.00"
+                return web.Response(status=503)
+            return web.Response(status=status)
+
+        invoice_path = f"/invoices/{uuid4()}/payments"
+        app = web.Application()
+        app.router.add_post(PREFIX + invoice_path, respond)
+        app.router.add_get(PREFIX + "/commands/{key}", respond)
+        async with TestServer(app) as server, ClientSession() as session:
+            client = VisitClient(
+                DesktopSettings(
+                    api_base_url=str(server.make_url(PREFIX)),
+                    request_timeout_seconds=2,
+                    locale="en",
+                    allow_insecure_localhost=True,
+                ),
+                session,
+                lambda: "synthetic",
+                uuid4(),
+                RetryPolicy(max_attempts=2, base_delay_seconds=0.001),
+            )
+            with pytest.raises(error_type) as denial:
+                await client.request("POST", invoice_path, key=key, version=2, body=payload)
+        assert denial.value.message_key == "api.request.failed"
+        assert denial.value.safe_details.get(PRIOR_WRITE_UNCERTAIN) == (
+            "true" if prior_loss else None
+        )
+        write = (
+            "POST",
+            PREFIX + invoice_path,
+            json.dumps({"amount": "400.00"}).encode(),
+            str(key),
+            '"2"',
+        )
+        lookup = ("GET", PREFIX + f"/commands/{key}", b"", None, None)
+        assert trace == ([write, lookup, write] if prior_loss else [write])
 
     asyncio.run(verify())
 

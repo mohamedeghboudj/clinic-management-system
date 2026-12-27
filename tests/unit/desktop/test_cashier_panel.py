@@ -15,7 +15,7 @@ import pytest
 from clinic_management.application.contracts.visit import ChangeHint
 from clinic_management.desktop.panels.billing import CashierPanel
 from clinic_management.desktop.views.billing import BillingViewState
-from clinic_management.domain.access.enums import Permission
+from clinic_management.domain.access.enums import Role
 from tests.support.billing_fixtures import PATIENT_ID, money
 from tests.unit.application.test_billing_workflow import principal
 from tests.unit.desktop.cashier_support import (
@@ -326,9 +326,10 @@ def test_excess_and_invalid_money_do_not_change_ledger(patch: pytest.MonkeyPatch
 
 def test_denied_payment_and_cross_clinic_read_clear_details(patch: pytest.MonkeyPatch) -> None:
     """A denied cashier write or out-of-clinic invoice cannot retain private projections."""
-    transport = Transport(permissions=(Permission.BILLING_READ, Permission.BILLING_WRITE))
+    transport = Transport()
     panel, host, _, _ = _setup(patch, transport=transport)
     invoice_id = _issued(panel, host)
+    transport.actor = replace(principal(), roles=frozenset({Role.OWNER}))
     _pay(panel)
     host.jobs.drain()
     assert "unavailable" in panel._form.status.get()

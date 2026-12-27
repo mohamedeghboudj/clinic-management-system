@@ -7,10 +7,11 @@ from tkinter import messagebox, ttk
 
 import pytest
 
+from tests.support.billing_fixtures import CONSULTATION_ID
 from tests.unit.application.test_billing_workflow import principal
 from tests.unit.desktop.cashier_support import (
     DUE,
-    VISIT,
+    SERVICES,
     Host,
     Selection,
     Session,
@@ -61,7 +62,7 @@ def _exercise(scale: int) -> None:
         return True
 
     transport = Transport()
-    host = Host(Session(principal(), transport.client()), VISIT)
+    host = Host(Session(principal(), transport.client()), Selection())
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(messagebox, "askyesno", confirm)
         try:
@@ -83,6 +84,11 @@ def _exercise_window(
     size = (form.frame.winfo_reqwidth(), form.frame.winfo_reqheight())
     assert size[0] <= 1366 and size[1] <= 768, f"Initial form size at {scale}%: {size}"
     root.focus_force()
+    form.inputs["consultation_ref"].set(str(CONSULTATION_ID))
+    form.inputs["service_refs"].set(", ".join(map(str, SERVICES)))
+    _activate(root, form.buttons["load_visit"])
+    host.jobs.drain()
+    assert host.current().consultation_id == CONSULTATION_ID and not transport.state.invoices
     draft = form.buttons["draft"]
     assert draft.tk_focusNext() is not draft
     _activate(root, draft)

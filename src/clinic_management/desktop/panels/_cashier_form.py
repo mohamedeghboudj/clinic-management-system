@@ -12,10 +12,12 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from clinic_management.desktop.panels._cashier_command import parse_amount
+from clinic_management.desktop.panels._cashier_references import CashierInvoice
 from clinic_management.desktop.presenters.billing import InvoicePresentation
 from clinic_management.domain.billing.enums import InvoiceStatus, PaymentMethod, SettlementStatus
 
 if TYPE_CHECKING:
+    from clinic_management.desktop.panels._cashier_references import PaymentReference
     from clinic_management.desktop.panels.billing import CashierPanel
 
 _INVOICE_FIELDS = (
@@ -49,22 +51,23 @@ class CashierControls:
     held: bool
     can_draft: bool
 
-    def enabled(self, invoice: InvoicePresentation | None, receipts: tuple[str, ...]) -> set[str]:
+    def enabled(self, ledger: CashierInvoice | None) -> set[str]:
         """Expose only actions available in the current state."""
         if self.closed:
             return set()
         if self.busy:
-            return {"open"}
+            return {"open", "load_visit"} if self.pending is None else {"open"}
         actions = {"open", "refresh"}
         if self.pending is not None:
             return actions | {"recover"} if self.matching else actions
+        actions.add("load_visit")
         if self.denied:
             return actions
-        if invoice is not None:
-            return actions | invoice_actions(invoice, receipts, held=self.held)
+        if ledger is not None:
+            return actions | invoice_actions(ledger, held=self.held)
         return actions | {"draft"} if self.can_draft else actions
 
-    def status(self, message: str) -> str:
+    def status(self, message: str, ledger: CashierInvoice | None) -> str:
         """Distinguish active work, uncertain commands and required ledger review."""
         if self.closed or self.denied:
             return message
@@ -74,6 +77,8 @@ class CashierControls:
             if not self.matching:
                 return "Return to the original invoice or visit to reconcile the pending command."
             return _PAYMENT_UNKNOWN if self.pending == "pay" else UNKNOWN
+        if self.held and ledger is not None and not ledger.payments:
+            return "Payment paused. Ask an authorized ledger operator to check this invoice."
         return f"{message} {_PAYMENT_HOLD}".strip() if self.held else message
 
 
@@ -89,12 +94,15 @@ class CashierForm:
         self.buttons: dict[str, ttk.Button] = {}
         self._references: dict[str, tk.StringVar] = {}
         self._invoice: dict[str, tk.StringVar] = {}
+        self._payment_labels: dict[str, PaymentReference] = {}
+        self._can_reverse = False
         self.status = tk.StringVar(master=self.frame)
         self._panel = panel
         actions: dict[str, Callable[[], None]] = {
             "open": self._open,
             "refresh": partial(panel.refresh, None),
-            "draft": panel.draft,
+            "load_visit": self._load_visit,
+            "draft": self._draft,
             "issue": self._issue,
             "pay": self._pay,
             "recover": panel.recover,
@@ -107,26 +115,7 @@ class CashierForm:
         self._button(lookup, 0, 2, "open", "Open", actions)
         self._button(lookup, 0, 3, "refresh", "Refresh", actions)
 
-        visit = self._section("Selected visit", 1)
-        for row, (key, label) in enumerate(
-            (
-                ("patient", "Patient reference"),
-                ("consultation", "Consultation"),
-                ("services", "Services"),
-            )
-        ):
-            value = tk.StringVar(master=self.frame)
-            self._references[key] = value
-            ttk.Label(visit, text=label).grid(row=row, column=0, sticky="nw", padx=("0p", "6p"))
-            if key == "services":
-                ttk.Entry(visit, textvariable=value, width=38, state="readonly").grid(
-                    row=row, column=1, sticky="ew", columnspan=3
-                )
-            else:
-                ttk.Label(visit, textvariable=value).grid(
-                    row=row, column=1, sticky="w", columnspan=3
-                )
-        self._button(visit, 0, 4, "draft", "Create draft", actions)
+        self._visit_fields(actions)
 
         invoice = self._section("Invoice", 2)
         for index, (key, label) in enumerate(_INVOICE_FIELDS):
@@ -146,7 +135,9 @@ class CashierForm:
 
         reversal = self._section("Reverse a payment", 4)
         ttk.Label(reversal, text="Payment receipt").grid(row=0, column=0, sticky="w")
-        self.payment_receipts = self._choice(reversal, 0, 1, "receipt", [], width=38)
+        self.inputs["receipt"] = tk.StringVar(master=self.frame)
+        self.payment_receipts = self._choice(reversal, 0, 1, "receipt_display", [], width=57)
+        self.payment_receipts.bind("<<ComboboxSelected>>", self._select_receipt)
         self._entry(reversal, 1, "reversal", "Amount (DZD)", width=16)
         self._entry(reversal, 1, "reason", "Reason", width=26, column=2)
         self._button(reversal, 0, 2, "reverse", "Reverse payment", actions, span=2)
@@ -154,6 +145,17 @@ class CashierForm:
         ttk.Label(self.frame, textvariable=self.status, wraplength="410p", justify="left").grid(
             row=5, column=0, sticky="ew", pady=("4p", "0p")
         )
+
+    def _visit_fields(self, actions: dict[str, Callable[[], None]]) -> None:
+        """Allow a cashier to load a finalized consultation with chosen service IDs."""
+        visit = self._section("Selected visit", 1)
+        value = self._references["patient"] = tk.StringVar(master=self.frame)
+        ttk.Label(visit, text="Patient reference").grid(row=0, column=0, sticky="w")
+        ttk.Label(visit, textvariable=value).grid(row=0, column=1, sticky="w")
+        self._entry(visit, 1, "consultation_ref", "Finalized consultation", width=38)
+        self._entry(visit, 2, "service_refs", "Service UUIDs, comma-separated", width=38)
+        self._button(visit, 1, 2, "load_visit", "Load visit", actions)
+        self._button(visit, 2, 2, "draft", "Create draft", actions)
 
     def _section(self, title: str, row: int) -> ttk.Labelframe:
         """Place a labeled group with a stretchable entry column."""
@@ -219,23 +221,19 @@ class CashierForm:
         self,
         invoice: InvoicePresentation | None,
         *,
-        references: tuple[str, str, str],
-        receipts: tuple[str, ...],
+        patient: str,
+        payments: tuple[PaymentReference, ...],
         enabled: set[str],
         message: str,
     ) -> None:
         """Render one snapshot of authorized data and permitted UI actions."""
-        for value, reference in zip(self._references.values(), references, strict=True):
-            value.set(reference or "—")
+        self._references["patient"].set(patient or "—")
         for key, value in self._invoice.items():
             value.set((getattr(invoice, key, None) or "—").replace("_", " "))
-        self.payment_receipts.configure(
-            values=receipts, state="readonly" if receipts else "disabled"
-        )
-        if self.inputs["receipt"].get() not in receipts:
-            self.inputs["receipt"].set(receipts[-1] if receipts else "")
         for name, button in self.buttons.items():
             button.state(["!disabled" if name in enabled else "disabled"])
+        self._can_reverse = "reverse" in enabled
+        self._render_payments(payments)
         shown, hidden = (
             ("review_ledger", "recover")
             if "review_ledger" in enabled
@@ -248,6 +246,23 @@ class CashierForm:
         self.buttons[shown].grid()
         self.status.set(message)
 
+    def _render_payments(self, payments: tuple[PaymentReference, ...]) -> None:
+        """Display the authorized ledger independently of the reversal grant."""
+        self._payment_labels = {_payment_label(item): item for item in payments}
+        labels = tuple(self._payment_labels)
+        self.payment_receipts.configure(values=labels, state="readonly" if labels else "disabled")
+        selected = self.inputs["receipt_display"]
+        if selected.get() not in self._payment_labels:
+            selected.set(labels[-1] if labels else "")
+        self._select_receipt()
+
+    def _select_receipt(self, _event: tk.Event[tk.Misc] | None = None) -> None:
+        """Keep the selected payment ID and its reversible amount aligned with the widget."""
+        item = self._payment_labels.get(self.inputs["receipt_display"].get())
+        self.inputs["receipt"].set(str(item.payment_id) if item else "")
+        enabled = self._can_reverse and item is not None and item.remaining > 0
+        self.buttons["reverse"].state(["!disabled" if enabled else "disabled"])
+
     def confirm(self, title: str, message: str) -> bool:
         """Ask the cashier to explicitly confirm the displayed financial action."""
         return messagebox.askyesno(title, message, default=messagebox.NO, parent=self.frame)
@@ -258,6 +273,7 @@ class CashierForm:
         self.inputs.clear()
         self._references.clear()
         self._invoice.clear()
+        self._payment_labels.clear()
         self.buttons.clear()
         del self.payment_receipts
         del self.frame
@@ -287,6 +303,25 @@ class CashierForm:
             return
         self._panel.issue(due_on)
 
+    def _visit_input(self) -> tuple[UUID | None, tuple[UUID, ...]]:
+        """Parse the entered visit and chosen services as references only."""
+        try:
+            consultation = UUID(self.inputs["consultation_ref"].get().strip())
+            services = tuple(
+                UUID(value.strip()) for value in self.inputs["service_refs"].get().split(",")
+            )
+        except ValueError:
+            return None, ()
+        return consultation, services
+
+    def _load_visit(self) -> None:
+        """Request authorization for the entered finalized consultation."""
+        self._panel.open_visit(*self._visit_input())
+
+    def _draft(self) -> None:
+        """Prevent edits in the reference fields from silently using the previous visit."""
+        self._panel.draft(entered=self._visit_input())
+
     def _pay(self) -> None:
         """Read payment inputs before confirming the intent."""
         try:
@@ -312,26 +347,35 @@ def payable(invoice: InvoicePresentation) -> bool:
     return invoice.settlement in {SettlementStatus.UNPAID, SettlementStatus.PARTIAL}
 
 
-def payment_held(invoice: InvoicePresentation, reviewed_version: int | None) -> bool:
+def payment_held(ledger: CashierInvoice, reviewed_version: int | None) -> bool:
     """Require ledger review before payment on a revision with unreviewed activity."""
+    invoice = ledger.invoice
     return (
-        invoice.status == InvoiceStatus.ISSUED
+        ledger.page.can_record
+        and invoice.status == InvoiceStatus.ISSUED
         and payable(invoice)
-        and invoice.version > ISSUED_VERSION
+        and (
+            invoice.version > ISSUED_VERSION
+            or invoice.settlement == SettlementStatus.PARTIAL
+            or bool(ledger.payments)
+        )
         and invoice.version != reviewed_version
     )
 
 
-def invoice_actions(
-    invoice: InvoicePresentation, receipts: tuple[str, ...], *, held: bool
-) -> set[str]:
+def invoice_actions(ledger: CashierInvoice, *, held: bool) -> set[str]:
     """Show the action appropriate to the authorized invoice state."""
+    invoice, page = ledger.invoice, ledger.page
     if invoice.status == InvoiceStatus.DRAFT:
-        return {"issue"}
+        return {"issue"} if page.can_issue else set()
     if invoice.status != InvoiceStatus.ISSUED:
         return set()
-    actions = {"review_ledger"} if held else {"pay"} if payable(invoice) else set()
-    if receipts:
+    actions: set[str] = set()
+    if held and ledger.payments:
+        actions.add("review_ledger")
+    if not held and page.can_record and payable(invoice):
+        actions.add("pay")
+    if page.can_reverse and any(item.remaining > 0 for item in ledger.payments):
         actions.add("reverse")
     return actions
 
@@ -340,8 +384,16 @@ def ledger_review_message(invoice: InvoicePresentation) -> str:
     """Ask the cashier to attest to a completed review in the approved ledger."""
     return (
         f"Invoice {invoice.number or invoice.invoice_id}\n\n"
-        "This screen cannot identify an earlier payment without its original reference. "
-        "Check the approved ledger or ask an authorized ledger operator.\n\n"
+        "Check the payments in the approved ledger or ask an authorized ledger operator. "
+        "If the earlier outcome is still uncertain, leave payment paused.\n\n"
         "Have you verified the earlier activity and resolved any uncertain payments "
         "for this invoice in the approved ledger?"
+    )
+
+
+def _payment_label(item: PaymentReference) -> str:
+    """Identify the payment with amounts, method, receipt time and its complete reference."""
+    return (
+        f"{item.payment_id.hex[-8:]}  {item.amount:.2f} DZD  {item.remaining:.2f} left  "
+        f"{item.method.value}  {item.received_at:%Y-%m-%d %H:%M %Z}  {item.payment_id}"
     )
