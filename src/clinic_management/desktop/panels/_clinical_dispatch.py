@@ -11,7 +11,7 @@ from uuid import UUID
 
 from clinic_management.desktop.panels._clinical_helpers import (
     DENIED_OR_UNAVAILABLE_CODES,
-    HostLike,
+    ActiveSessionLike,
     JobsLike,
     SelectionLike,
     StatusKind,
@@ -275,33 +275,43 @@ def default_confirm(title: str, message: str) -> bool:
     return bool(messagebox.askyesno(title, message, default="no"))
 
 
+class _ReadHost(Protocol):
+    """Read-only host subset needed by viewport and failure dispatchers."""
+
+    @property
+    def jobs(self) -> JobsLike:
+        """Return job bridge."""
+
+    @property
+    def session(self) -> ActiveSessionLike:
+        """Return active session."""
+
+    def expire(self) -> None:
+        """Expire active session."""
+
+
 class _GuardedPanelTarget(Protocol):
     """Panel interface consumed by ``EpochGuardedViewPort``."""
 
     @property
     def epoch(self) -> int:
         """Return session epoch."""
-        ...
 
     @property
     def visit_token(self) -> int:
         """Return active visit token."""
-        ...
 
     @property
     def closed(self) -> bool:
         """Return whether panel was closed."""
-        ...
 
     @property
     def session_expired(self) -> bool:
         """Return whether session expiration locked the panel."""
-        ...
 
     @property
-    def host(self) -> HostLike:
+    def host(self) -> _ReadHost:
         """Return host."""
-        ...
 
     def apply_state(
         self,
@@ -313,7 +323,6 @@ class _GuardedPanelTarget(Protocol):
         preserve_draft: bool = False,
     ) -> None:
         """Apply state on Tk thread."""
-        ...
 
 
 class EpochGuardedViewPort:
@@ -417,7 +426,7 @@ class _FailureTarget(Protocol):
         ...
 
     @property
-    def host(self) -> HostLike:
+    def host(self) -> _ReadHost:
         """Return active host."""
         ...
 

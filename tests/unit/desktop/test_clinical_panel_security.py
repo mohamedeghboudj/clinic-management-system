@@ -29,6 +29,7 @@ from clinic_management.desktop.panels.clinical import ClinicalPanel
 from clinic_management.desktop.views import clinical as clinical_views
 from clinic_management.domain.access.principal import Principal
 from clinic_management.domain.shared.errors import AuthenticationError, ClinicError
+from tests.support.clinical_transaction import memory_workflow_appointment_context
 from tests.unit.application.test_clinical_workflow import APPT_ID, PATIENT_ID, _setup_clinic
 
 type _Pending = tuple[
@@ -146,6 +147,7 @@ class _HandlerBridgeTransport:
 
     def __init__(self, workflow: ClinicalService, principal: Principal) -> None:
         """Initialize handler bridge for a fixed acting principal."""
+        self.workflow = workflow
         self.handlers = ClinicalHttpHandlers(workflow)
         self.principal = principal
         self.force_error: ClinicError | None = None
@@ -171,6 +173,17 @@ class _HandlerBridgeTransport:
             headers["If-Match"] = f'"{version}"'
         raw = json.dumps(body) if body is not None else "{}"
         parts = [p for p in path.split("/") if p]
+        if (
+            method == "GET"
+            and len(parts) == 3
+            and parts[0] == "appointments"
+            and parts[2] == "context"
+        ):
+            payload = memory_workflow_appointment_context(
+                self.workflow, self.principal, UUID(parts[1])
+            )
+            self.payload_log.append(payload)
+            return payload
         req = _HttpReq(
             headers=headers, match_info=self._match(parts), query=query or {}, raw_body=raw
         )
@@ -378,7 +391,7 @@ def test_real_clinical_handlers_enforce_assignment_and_hide_narrative(
         finally:
             panel_a.close()
 
-        denied_codes = {"PERMISSION_DENIED", "ACCESS_DENIED", "CLINICAL_ACCESS_DENIED"}
+        denied_codes = {"PERMISSION_DENIED", "ACCESS_DENIED", "CLINICAL_ACCESS_DENIED", "NOT_FOUND"}
         for denied_actor in (doc_b, secretary):
             denied_tx = _HandlerBridgeTransport(workflow, denied_actor)
             panel_denied = ClinicalPanel(
@@ -412,9 +425,24 @@ def test_pending_fetch_cancelled_on_signout(monkeypatch: pytest.MonkeyPatch) -> 
         assert panel.closed is True
 
 
-def test_validation_edges_high_contrast_and_auth_expiry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _exercise_closed_panel(panel2: ClinicalPanel) -> None:
+    """Ensure closed panel ignores subsequent user and host callbacks safely."""
+    panel2.open_visit(APPT_ID, PATIENT_ID)
+    panel2.start("x")
+    panel2.save("x")
+    panel2.show(_Sel(patient_id=PATIENT_ID))
+    panel2.refresh(None)
+    panel2.set_responsive_width(950)
+    panel2._amend_entry("r", "t")
+    for name in (
+        "finalize reload _focus_filter _on_escape _compare_conflict "
+        "_on_note_edited _add_rx_item _issue_rx _open_selected_history "
+        "_confirm_services_for_billing"
+    ).split():
+        getattr(panel2, name)()
+
+
+def test_validation_edges_high_contrast_and_auth_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify empty-action guards, shortcut focus, down reorder and auth expiry handling."""
     _, workflow, doc_a, _, _ = _setup_clinic()
     tx = _HandlerBridgeTransport(workflow, doc_a)
@@ -422,18 +450,16 @@ def test_validation_edges_high_contrast_and_auth_expiry(
         panel2 = ClinicalPanel(frame, _Host(doc_a, tx, immediate=True), confirm=lambda _t, _m: True)
         try:
             panel2.save("Pre-start save routes safely")
-            panel2._issue_rx()
-            assert "[! Error]" in panel2.widgets.status_var.get()
-            panel2._open_selected_history()
-            assert "[! Error]" in panel2.widgets.status_var.get()
-            panel2._amend_entry("", "")
-            assert "[! Error]" in panel2.widgets.status_var.get()
-            panel2._confirm_services_for_billing()
-            assert "[! Error]" in panel2.widgets.status_var.get()
-
+            for action in (
+                panel2._issue_rx,
+                panel2._open_selected_history,
+                lambda: panel2._amend_entry("", ""),
+                panel2._confirm_services_for_billing,
+            ):
+                action()
+                assert "[! Error]" in panel2.widgets.status_var.get()
             panel2.open_visit(APPT_ID, PATIENT_ID)
-            assert panel2.state.appointment_id == APPT_ID
-            assert panel2.frame is panel2.widgets.root
+            assert panel2.state.appointment_id == APPT_ID and panel2.frame is panel2.widgets.root
             panel2.refresh(None)
             panel2.show(_Sel(patient_id=PATIENT_ID, appointment_id=APPT_ID, service_ids=(uuid4(),)))
             panel2.reload()
@@ -451,7 +477,6 @@ def test_validation_edges_high_contrast_and_auth_expiry(
             panel2._move_rx_item(1)
             assert [i.medication.name for i in panel2.state.prescription_items] == ["MedB", "MedA"]
             panel2._on_resize(SimpleNamespace(widget=panel2.widgets.root, width=850))  # type: ignore[arg-type]
-
             tx.force_error = AuthenticationError(code="UNAUTHENTICATED", message_key="auth.expired")
             panel2.refresh(None)
             assert cast("_Host", panel2.host).expired >= 1
@@ -461,10 +486,8 @@ def test_validation_edges_high_contrast_and_auth_expiry(
                 raise RuntimeError("boom")
 
             panel2._submit_read(_boom)
-            assert (
-                "str" not in panel2.widgets.status_var.get()
-                or "unavailable" in panel2.widgets.status_var.get().lower()
-            )
+            status = panel2.widgets.status_var.get().lower()
+            assert "str" not in status or "unavailable" in status
             assert "Reconnected" in format_hint_label(None)
             monkeypatch.setattr(_clinical_helpers, "is_high_contrast_windows", lambda: True)
             configure_clinical_styles(frame)
@@ -472,23 +495,4 @@ def test_validation_edges_high_contrast_and_auth_expiry(
             assert isinstance(is_high_contrast_windows(), bool)
         finally:
             panel2.close()
-        for fn in (
-            lambda: panel2.open_visit(APPT_ID, PATIENT_ID),
-            lambda: panel2.start("x"),
-            lambda: panel2.save("x"),
-            panel2.finalize,
-            panel2.reload,
-            lambda: panel2.show(_Sel(patient_id=PATIENT_ID)),
-            lambda: panel2.refresh(None),
-            lambda: panel2.set_responsive_width(950),
-            panel2._focus_filter,
-            panel2._on_escape,
-            panel2._compare_conflict,
-            panel2._on_note_edited,
-            panel2._add_rx_item,
-            panel2._issue_rx,
-            panel2._open_selected_history,
-            lambda: panel2._amend_entry("r", "t"),
-            panel2._confirm_services_for_billing,
-        ):
-            fn()
+        _exercise_closed_panel(panel2)

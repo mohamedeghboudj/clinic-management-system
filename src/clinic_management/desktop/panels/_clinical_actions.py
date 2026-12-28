@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
 from dataclasses import replace
 from typing import Protocol
 from uuid import UUID
@@ -29,6 +28,13 @@ from clinic_management.desktop.panels._clinical_helpers import (
     validate_start_context,
 )
 from clinic_management.desktop.panels._clinical_layout import ClinicalWidgets, LayoutCallbacks
+from clinic_management.desktop.panels._clinical_verification import (
+    break_widget_cycles as break_widget_cycles,
+)
+from clinic_management.desktop.panels._clinical_verification import (
+    collect_widget_nodes as collect_widget_nodes,
+)
+from clinic_management.desktop.panels._clinical_verification import verify_visit_step
 from clinic_management.desktop.presenters.clinical import ClinicalPresenter, ClinicalViewState
 from clinic_management.domain.shared.errors import ValidationError
 
@@ -214,8 +220,28 @@ async def fetch_encounter_and_lists(
         expected_appointment_id=appointment_id,
         expected_patient_id=patient_id,
     )
-    if res.error_code is None:
+    if res.error_code is None and (presenter.is_current is None or presenter.is_current()):
         await fetch_patient_lists(presenter, patient_id)
+
+
+async def verify_and_fetch_visit_lists(
+    presenter: ClinicalPresenter,
+    patient_id: UUID,
+    appointment_id: UUID,
+) -> None:
+    """Verify checked-in encounter assignment before loading patient history and services."""
+    ok, err = await verify_visit_step(
+        presenter.client.transport,
+        patient_id=patient_id,
+        appointment_id=appointment_id,
+        consultation_id=None,
+        is_current=presenter.is_current,
+    )
+    if not ok:
+        if err is not None:
+            presenter.reset_context(status_key=err[0], error_code=err[1])
+        return
+    await fetch_patient_lists(presenter, patient_id)
 
 
 def refresh_workspace(
@@ -246,15 +272,15 @@ def refresh_workspace(
     submit_read(_work, on_complete=_announce)
 
 
-def _resolve_handoff_selection(
+def _resolve_handoff_selection[SelT: SelectionLike](
     state: ClinicalViewState,
-    current_selection: SelectionLike,
+    current_selection: SelT,
     visible_services: tuple[ServiceSnapshot, ...],
     indices: tuple[int, ...],
     confirm: ConfirmCallback,
     *,
     is_valid_now: Callable[[UUID], bool],
-) -> tuple[tuple[UUID, ...], SelectionLike] | None:
+) -> tuple[tuple[UUID, ...], SelT] | None:
     """Validate finalized encounter & services, confirm with operator and build selection."""
     chosen = tuple(dict.fromkeys(visible_services[idx].service_id for idx in indices))
     cons = state.consultation
@@ -273,10 +299,10 @@ def _resolve_handoff_selection(
     return chosen, handoff
 
 
-def confirm_billing_handoff(
+def confirm_billing_handoff[SelT: SelectionLike](
     widgets: ClinicalWidgets,
     presenter: ClinicalPresenter,
-    host: HostLike,
+    host: HostLike[SelT],
     visible_services: tuple[ServiceSnapshot, ...],
     confirm: ConfirmCallback,
     *,
@@ -355,6 +381,8 @@ def start_visit_consultation(
 ) -> None:
     """Validate checked-in context and start draft consultation safely."""
     state = presenter.state
+    if state.consultation is not None or state.loading or state.error_code is not None:
+        return
     appt_id, patient_id = state.appointment_id, state.patient_id
     err = validate_start_context(patient_id, appt_id)
     if err is not None or appt_id is None or patient_id is None:
@@ -386,28 +414,24 @@ def issue_prescription_action(
         run_write("[Saving…] Issuing prescription", presenter.issue_prescription)
 
 
-def collect_widget_nodes(root_widget: object) -> list[object]:
-    """Collect descendant widgets before ``destroy`` clears child mappings."""
-    stack = [root_widget]
-    nodes: list[object] = []
-    while stack:
-        node = stack.pop()
-        nodes.append(node)
-        children = getattr(node, "children", None)
-        if isinstance(children, dict):
-            stack.extend(children.values())
-    return nodes
-
-
-def break_widget_cycles(nodes: list[object], root_widget: object) -> None:
-    """Break Tk child/master reference cycles after destroy so Variables collect at once."""
-    for node in nodes:
-        children = getattr(node, "children", None)
-        if isinstance(children, dict):
-            children.clear()
-        if node is not root_widget and hasattr(node, "master"):
-            with suppress(Exception):
-                node.master = None
+def _reset_for_load(
+    widgets: ClinicalWidgets,
+    presenter: ClinicalPresenter,
+    *,
+    patient_id: UUID | None,
+    appointment_id: UUID | None,
+    status: str | None = None,
+) -> None:
+    """Reset presenter and widgets before starting a background context load."""
+    presenter.reset_context(
+        patient_id=patient_id,
+        appointment_id=appointment_id,
+        status_key="clinical.ui.loading" if patient_id else "clinical.ui.idle",
+        loading=patient_id is not None,
+    )
+    widgets.clear_all(presenter.state)
+    if status is not None:
+        widgets.set_status(status, "info")
 
 
 def dispatch_open_visit(
@@ -417,15 +441,15 @@ def dispatch_open_visit(
     patient_id: UUID,
     submit_read: Callable[[Callable[[], Awaitable[object]]], None],
 ) -> None:
-    """Prepare checked-in appointment view and fetch lists without creating a draft."""
-    presenter.reset_context(
+    """Prepare checked-in appointment view, verify assignment and fetch lists."""
+    _reset_for_load(
+        widgets,
+        presenter,
         patient_id=patient_id,
         appointment_id=appointment_id,
-        status_key="clinical.ui.appointment_ready",
+        status="[Refreshing…] Verifying visit and loading patient lists",
     )
-    widgets.clear_all(presenter.state)
-    widgets.set_status("[Refreshing…] Loading patient history and services", "info")
-    submit_read(lambda: fetch_patient_lists(presenter, patient_id))
+    submit_read(lambda: verify_and_fetch_visit_lists(presenter, patient_id, appointment_id))
 
 
 def dispatch_selection_load(
@@ -437,21 +461,16 @@ def dispatch_selection_load(
     sync_view: Callable[[tuple[str, str]], None],
 ) -> None:
     """Load selected consultation/visit/patient read path cleanly after context reset."""
-    presenter.reset_context(
-        patient_id=value.patient_id,
-        appointment_id=value.appointment_id,
-        status_key="clinical.ui.loading" if value.patient_id else "clinical.ui.idle",
-    )
-    widgets.clear_all(presenter.state)
-    presenter.set_selected_services(value.service_ids)
-    if value.patient_id is None:
-        return
     pid, appt_id, cid = value.patient_id, value.appointment_id, value.consultation_id
+    _reset_for_load(widgets, presenter, patient_id=pid, appointment_id=appt_id)
+    presenter.set_selected_services(value.service_ids)
+    if pid is None:
+        return
     if cid is not None:
         if appt_id is None:
             sync_view(("clinical.ui.context_mismatch", "CONTEXT_MISMATCH"))
             return
-        widgets.set_status("[Refreshing…] Loading consultation and history", "info")
+        widgets.set_status("[Refreshing…] Verifying and loading consultation", "info")
         submit_read(lambda: fetch_encounter_and_lists(presenter, pid, appt_id, cid))
     elif appt_id is not None:
         dispatch_open_visit(widgets, presenter, appt_id, pid, submit_read)

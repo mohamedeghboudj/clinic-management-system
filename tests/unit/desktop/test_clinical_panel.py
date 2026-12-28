@@ -19,7 +19,7 @@ import pytest
 from clinic_management.application.contracts.visit import ChangeHint
 from clinic_management.desktop.panels import _clinical_helpers, _clinical_layout
 from clinic_management.desktop.panels._clinical_helpers import SelectionLike
-from clinic_management.desktop.panels.clinical import ClinicalPanel, mount
+from clinic_management.desktop.panels.clinical import ClinicalPanel
 from clinic_management.desktop.views import clinical as clinical_views
 from clinic_management.domain.access.enums import Role
 from clinic_management.domain.access.principal import Principal
@@ -326,7 +326,8 @@ def test_mount_open_visit_double_click_and_stale_recovery(
         tx = _FakeTransport()
         host = _FakeHost(tx, immediate=True)
         host.select(_FakeSelection(patient_id=PATIENT_ID, appointment_id=APPT_ID))
-        mounted = mount(container, host)
+        mounted = ClinicalPanel(container, host)
+        mounted.show(host.current())
         assert mounted.state.consultation is None
         assert not any(m == "POST" and p == "/consultations" for m, p, *_ in tx.calls)
         mounted.close()
@@ -373,6 +374,7 @@ def test_finalize_prescriptions_corrections_and_billing_selection(
     """Verify confirmation guards, ordered Rx builder, amendments and safe billing handoff."""
     with _tk_frame(monkeypatch) as container:
         panel, host, tx = _panel(container, confirm_answers=[False, True, True, True, True])
+        tx.consultation_exists = True
         try:
             panel.show(
                 _FakeSelection(
@@ -424,6 +426,7 @@ def test_denials_context_switch_reconnect_stale_epoch_and_layout(
     """Verify denial wipes text, reconnect keeps drafts, stale epochs drop and narrow stacks."""
     with _tk_frame(monkeypatch) as container:
         panel, host, tx = _panel(container, confirm_answers=[False, True])
+        tx.consultation_exists = True
         try:
             panel.show(
                 _FakeSelection(
@@ -486,11 +489,10 @@ def test_denials_context_switch_reconnect_stale_epoch_and_layout(
 def test_clinical_panel_headless_ci_harness(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify headless fake-Tk fallback passes cleanly for X11-less Linux CI."""
     root = _install_headless_tk(monkeypatch)
-    panel, host, _ = _panel(root)
+    panel, host, tx = _panel(root)
+    tx.consultation_exists = True
     try:
-        panel.show(
-            _FakeSelection(patient_id=PATIENT_ID, appointment_id=APPT_ID, consultation_id=CONS_ID)
-        )
+        panel.show(_FakeSelection(PATIENT_ID, APPT_ID, CONS_ID))
         assert panel.state.consultation is not None and not host.selections
         assert "Initial note" in panel.view_frame.note_text.get("1.0", "end")
     finally:

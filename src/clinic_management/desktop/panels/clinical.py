@@ -5,6 +5,7 @@ from __future__ import annotations
 import tkinter as tk
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from clinic_management.application.contracts.clinical import ClinicalEntrySummary
@@ -13,9 +14,7 @@ from clinic_management.desktop.clients.clinical import ClinicalApiClient
 from clinic_management.desktop.panels._clinical_actions import (
     add_rx_from_widgets,
     amend_selected_entry,
-    break_widget_cycles,
     build_panel_callbacks,
-    collect_widget_nodes,
     confirm_and_finalize,
     confirm_billing_handoff,
     dispatch_open_visit,
@@ -47,17 +46,24 @@ from clinic_management.desktop.panels._clinical_layout import (
     ClinicalWidgets,
     build_clinical_layout,
 )
+from clinic_management.desktop.panels._clinical_verification import destroy_panel_widgets
 from clinic_management.desktop.presenters.clinical import ClinicalPresenter, ClinicalViewState
 from clinic_management.domain.clinical.enums import ConsultationStatus
 
+if TYPE_CHECKING:
+    from clinic_management.desktop.contracts import (  # type: ignore[import-not-found, unused-ignore]
+        Host,
+        Panel,
+    )
 
-class ClinicalPanel:
+
+class ClinicalPanel[SelT: SelectionLike = SelectionLike]:
     """Authorized clinical documentation, prescription and amendment panel."""
 
     def __init__(
         self,
         parent: tk.Misc,
-        host: HostLike,
+        host: HostLike[SelT],
         *,
         confirm: ConfirmCallback | None = None,
     ) -> None:
@@ -107,24 +113,24 @@ class ClinicalPanel:
         return self._session_expired
 
     def _focus_filter(self, _event: object = None) -> str:
-        """Focus the active history and service filter box."""
+        """Focus active history/service filter box."""
         if not self.closed:
             self.widgets.filter_entry.focus_set()
         return "break"
 
     def _on_escape(self, _event: object = None) -> str:
-        """Clear non-destructive filter text on Escape."""
+        """Clear filter text on Escape."""
         if not self.closed and self.widgets.filter_var.get():
             self._clear_filter()
         return "break"
 
     def _on_resize(self, event: tk.Event[tk.Misc]) -> None:
-        """Respond to container resize events by adjusting column/row stacking."""
+        """Adjust column/row stacking on resize."""
         if not self.closed and event.widget is self.widgets.root:
             self.set_responsive_width(event.width)
 
     def set_responsive_width(self, width: int) -> None:
-        """Stack secondary lists under the primary note editor at narrow widths."""
+        """Stack secondary lists under primary editor at narrow widths."""
         if not self.closed:
             self.widgets.set_responsive_width(width)
 
@@ -446,7 +452,7 @@ class ClinicalPanel:
         expected_edit_seq: int = 0,
         preserve_draft: bool = False,
     ) -> None:
-        """Update Tk widgets on the main thread when epoch and visit are still current."""
+        """Update Tk widgets when epoch and visit match."""
         apply_panel_state(
             self,
             state,
@@ -458,11 +464,8 @@ class ClinicalPanel:
 
     def _refresh_chrome(self) -> None:
         """Sync header, status banner, conflict box and write controls."""
-        self.widgets.apply_chrome(
-            self._presenter.state,
-            command_in_flight=self._command_in_flight,
-            selected_history_id=self._selected_history_id,
-        )
+        s, cmd, hid = self._presenter.state, self._command_in_flight, self._selected_history_id
+        self.widgets.apply_chrome(s, command_in_flight=cmd, selected_history_id=hid)
 
     def _clear_filter(self) -> None:
         """Clear filter entry and refresh filtered side lists."""
@@ -471,9 +474,8 @@ class ClinicalPanel:
 
     def _apply_filters(self) -> None:
         """Filter patient history and active services without touching clinical notes."""
-        self._visible_history, self._visible_services = self.widgets.filter_lists(
-            self._presenter.state
-        )
+        lists = self.widgets.filter_lists(self._presenter.state)
+        self._visible_history, self._visible_services = lists
 
     def close(self) -> None:
         """Idempotently cancel pending jobs, wipe private widgets and release bindings."""
@@ -485,12 +487,10 @@ class ClinicalPanel:
         self._presenter.reset_context(status_key="clinical.ui.closed")
         self.widgets.clear_all(self._presenter.state)
         self.widgets.release()
-        nodes = collect_widget_nodes(self.widgets.root)
-        self.widgets.root.destroy()
-        break_widget_cycles(nodes, self.widgets.root)
+        destroy_panel_widgets(self.widgets.root)
 
 
-def mount(parent: tk.Misc, host: HostLike) -> ClinicalPanel:
+def mount(parent: tk.Misc, host: Host) -> Panel:
     """Mount M4's clinical panel into an M1 host container and render initial selection."""
     panel = ClinicalPanel(parent, host)
     panel.show(host.current())

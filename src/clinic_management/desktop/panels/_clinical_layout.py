@@ -28,6 +28,7 @@ from clinic_management.desktop.views.clinical import (
     ClinicalViewFrame,
     release_tk_variables,
 )
+from clinic_management.domain.clinical.enums import ConsultationStatus
 from clinic_management.domain.shared.errors import ValidationError
 
 
@@ -192,14 +193,16 @@ class ClinicalWidgets:
             replacement_entry=self.view_frame.replacement_text,
             compare_btn=self.compare_btn,
         )
+        is_final = cons is not None and cons.status is ConsultationStatus.FINAL
+        can_handoff = enabled and not blocked and is_final
+        self.confirm_services_btn.configure(state="normal" if can_handoff else "disabled")
 
     def filter_lists(
         self, state: ClinicalViewState
     ) -> tuple[tuple[ClinicalEntrySummary, ...], tuple[ServiceSnapshot, ...]]:
         """Filter patient history and active services without mutating clinical notes."""
-        return filter_clinical_side_lists(
-            state, self.filter_var.get().strip().lower(), self.history_list, self.services_list
-        )
+        query = self.filter_var.get().strip().lower()
+        return filter_clinical_side_lists(state, query, self.history_list, self.services_list)
 
     def clear_forms(self) -> None:
         """Clear transient correction, prescription and conflict form inputs."""
@@ -232,14 +235,13 @@ class ClinicalWidgets:
         if narrow == self.stacked:
             return
         self.stacked = narrow
+        self.root.rowconfigure(2, weight=1 if narrow else 0)
         if narrow:
             self.left_pane.grid_configure(row=1, column=0, columnspan=2, padx=0)
             self.side_pane.grid_configure(
                 row=2, column=0, columnspan=2, padx=0, pady=(BASE_UNIT, 0)
             )
-            self.root.rowconfigure(2, weight=1)
             return
-        self.root.rowconfigure(2, weight=0)
         self.left_pane.grid_configure(row=1, column=0, columnspan=1, padx=(0, BASE_UNIT))
         self.side_pane.grid_configure(row=1, column=1, columnspan=1, padx=(BASE_UNIT, 0), pady=0)
 
@@ -377,22 +379,23 @@ def _build_side_pane(
         row=0, column=2, padx=(BASE_UNIT, 0)
     )
 
-    ttk.Label(side, text="Patient History (no narrative)", style="ClinicalBody.TLabel").grid(
-        row=1, column=0, sticky="w"
-    )
+    hist_lbl = ttk.Label(side, text="Patient History (no narrative)", style="ClinicalBody.TLabel")
+    hist_lbl.grid(row=1, column=0, sticky="w")
     history_list = tk.Listbox(side, height=5, exportselection=False)
     history_list.grid(row=2, column=0, sticky="nsew", pady=(4, BASE_UNIT))
     open_btn = ttk.Button(side, text="Add / View Corrections", command=callbacks.on_open_entry)
     open_btn.grid(row=3, column=0, sticky="w", pady=(0, BASE_UNIT))
-    ttk.Label(side, text="Billable Services (distinct IDs only)", style="ClinicalBody.TLabel").grid(
-        row=4, column=0, sticky="w"
+    svc_lbl = ttk.Label(
+        side, text="Billable Services (distinct IDs only)", style="ClinicalBody.TLabel"
     )
+    svc_lbl.grid(row=4, column=0, sticky="w")
     services_list = tk.Listbox(side, height=4, selectmode="multiple", exportselection=False)
     services_list.grid(row=5, column=0, sticky="nsew", pady=(4, BASE_UNIT))
+    confirm_cmd = callbacks.on_confirm_services
     confirm_btn = ttk.Button(
         side,
         text="Confirm Services for Billing",
-        command=callbacks.on_confirm_services,
+        command=confirm_cmd,
         style="ClinicalPrimary.TButton",
     )
     confirm_btn.grid(row=6, column=0, sticky="w")
@@ -409,17 +412,14 @@ def build_clinical_layout(parent: tk.Misc, callbacks: LayoutCallbacks) -> Clinic
     header = ttk.Frame(root, style="ClinicalCard.TFrame", padding=BASE_UNIT)
     header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, BASE_UNIT))
     header.columnconfigure(0, weight=1)
-    ttk.Label(header, text="Clinical Care & Records", style="ClinicalHeading.TLabel").grid(
-        row=0, column=0, sticky="w"
-    )
+    title = ttk.Label(header, text="Clinical Care & Records", style="ClinicalHeading.TLabel")
+    title.grid(row=0, column=0, sticky="w")
     context_var = tk.StringVar(master=root, value="No patient or appointment selected")
     refreshed_var = tk.StringVar(master=root, value="Last confirmed: never")
-    ttk.Label(header, textvariable=context_var, style="ClinicalBody.TLabel").grid(
-        row=1, column=0, sticky="w"
-    )
-    ttk.Label(header, textvariable=refreshed_var, style="ClinicalSecondary.TLabel").grid(
-        row=1, column=1, sticky="e"
-    )
+    ctx_lbl = ttk.Label(header, textvariable=context_var, style="ClinicalBody.TLabel")
+    ctx_lbl.grid(row=1, column=0, sticky="w")
+    ref_lbl = ttk.Label(header, textvariable=refreshed_var, style="ClinicalSecondary.TLabel")
+    ref_lbl.grid(row=1, column=1, sticky="e")
 
     left = ttk.Frame(root, style="ClinicalCard.TFrame", padding=BASE_UNIT)
     left.grid(row=1, column=0, sticky="nsew", padx=(0, BASE_UNIT))

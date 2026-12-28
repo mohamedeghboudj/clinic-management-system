@@ -17,7 +17,7 @@ from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
 
 from clinic_management.api.clinical_routes import clinical_aiohttp_routes
-from clinic_management.api.platform import PREFIX, Handler, make_app
+from clinic_management.api.platform import PREFIX, PRINCIPAL, Handler, make_app
 from clinic_management.application.clinical import ClinicalService
 from clinic_management.application.contracts.health import ComponentHealth, HealthStatus
 from clinic_management.application.contracts.visit import CommandReceipt
@@ -32,12 +32,13 @@ from clinic_management.domain.access.principal import Principal
 from clinic_management.domain.clinical.service_catalog import ServiceCatalogItem
 from clinic_management.domain.people.doctor_profile import DoctorProfile
 from clinic_management.domain.scheduling.appointment import Appointment
-from clinic_management.domain.shared.errors import AuthenticationError
+from clinic_management.domain.shared.errors import AuthenticationError, ValidationError
 from clinic_management.domain.shared.money import Money
 from clinic_management.domain.shared.time_slot import TimeSlot
 from tests.support.clinical_transaction import (
     InMemoryReceiptRepository,
     MemoryVisitTransaction,
+    memory_appointment_context,
     memory_patient_assigned_staff,
 )
 from tests.support.clock import FrozenClock
@@ -192,7 +193,22 @@ class LoopbackClinic:
             lambda clinic: 0,
             lambda clinic, after: [],
         )
-        routes = cast("list[web.RouteDef]", clinical_aiohttp_routes(self.workflow))
+
+        async def appointment_context(request: web.Request) -> web.Response:
+            """Serve #74 ``GET /appointments/{id}/context`` contract from memory."""
+            try:
+                appt_id = UUID(request.match_info["appointment_id"])
+            except ValueError as exc:
+                raise ValidationError(
+                    code="INVALID_VALUE", message_key="reference.invalid"
+                ) from exc
+            payload = memory_appointment_context(self.store, request[PRINCIPAL], appt_id)
+            return web.json_response(payload, headers={"Cache-Control": "no-store"})
+
+        routes = [
+            *cast("list[web.RouteDef]", clinical_aiohttp_routes(self.workflow)),
+            web.get(PREFIX + "/appointments/{appointment_id}/context", appointment_context),
+        ]
         app = make_app(gateway, self.identity, routes)
 
         @web.middleware

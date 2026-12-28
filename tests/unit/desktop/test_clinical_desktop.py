@@ -13,7 +13,7 @@ from clinic_management.application.contracts.visit import (
     ChangeHint,
     ConsultationView,
 )
-from clinic_management.desktop.clients.clinical import ClinicalApiClient
+from clinic_management.desktop.clients.clinical import ClinicalApiClient, JsonTransport
 from clinic_management.desktop.panels._clinical_dispatch import (
     EpochGuardedViewPort,
     _FailureTarget,
@@ -27,6 +27,12 @@ from clinic_management.desktop.panels._clinical_dispatch import (
     should_prompt_before_leave,
 )
 from clinic_management.desktop.panels._clinical_helpers import SelectionLike
+from clinic_management.desktop.panels._clinical_verification import (
+    _FallbackReferenceClient,
+    map_visit_verification_error,
+    verified_load_consultation,
+    verified_start_and_reload,
+)
 from clinic_management.desktop.presenters.clinical import ClinicalPresenter, ClinicalViewState
 from clinic_management.domain.clinical.enums import ConsultationStatus
 from clinic_management.domain.clinical.medication import Medication
@@ -34,8 +40,10 @@ from clinic_management.domain.clinical.prescription import PrescriptionItem
 from clinic_management.domain.shared.errors import (
     AuthenticationError,
     ConflictError,
+    DependencyUnavailableError,
     NotFoundError,
     PermissionDeniedError,
+    ValidationError,
 )
 
 CLINIC_ID = UUID("00000000-0000-0000-0000-000000000401")
@@ -59,6 +67,7 @@ class _FakeTransport:
         self.version = 0
         self.fail_next_conflict = False
         self.fail_denied = False
+        self.consultation_exists = False
         self.amendments: list[dict[str, object]] = []
 
     async def request(
@@ -94,6 +103,7 @@ class _FakeTransport:
         if method == "POST" and path == "/consultations":
             assert body is not None
             self.note = str(body["note"])
+            self.consultation_exists = True
             return _receipt_dict(key or uuid4(), "ClinicalWorkflow.start", CONS_ID, 0)
         if method == "PATCH" and path.endswith("/note"):
             assert body is not None
@@ -128,6 +138,13 @@ class _FakeTransport:
 
     def _handle_get(self, path: str) -> dict[str, object]:
         """Handle simulated GET read endpoints."""
+        if path.startswith("/appointments/") and path.endswith("/context"):
+            return {
+                "appointment_id": str(APPT_ID),
+                "patient_id": str(PATIENT_ID),
+                "status": "CHECKED_IN",
+                "consultation_id": str(CONS_ID) if self.consultation_exists else None,
+            }
         if path.startswith("/consultations/"):
             return {
                 "consultation_id": str(CONS_ID),
@@ -412,3 +429,54 @@ def test_clinical_dispatch_guards_and_error_extraction() -> None:
     panel_stub.closed = True
     run_panel_failure(target, "TIMEOUT", exp_epoch=1, exp_visit=2)
     assert any(item[0] == "sync" for item in calls)
+
+
+def test_visit_verification_edges_headless() -> None:
+    """Cover visit-verification helpers, UUID checks and error mappings headlessly."""
+    for err_obj, expected_code in (
+        (AuthenticationError(code="AUTH_ERR", message_key="auth.x"), "UNAUTHENTICATED"),
+        (PermissionDeniedError(code="PERM_ERR", message_key="perm.x"), "PERM_ERR"),
+        (DependencyUnavailableError(code="DEP_ERR", message_key="dep.x"), "CONTEXT_UNAVAILABLE"),
+        (ValidationError(code="VAL_ERR", message_key="other.err"), "VAL_ERR"),
+    ):
+        assert map_visit_verification_error(err_obj)[1] == expected_code
+
+    async def run() -> None:
+        """Exercise reference validation failures, stale drops and ID mismatches."""
+        payload = {"appointment_id": str(UUID(int=0))}
+        req = lambda *_a, **_k: asyncio.sleep(0, result=payload)  # noqa: E731
+        fb = _FallbackReferenceClient(cast("JsonTransport", SimpleNamespace(request=req)))
+        try:
+            await fb.require_visit(
+                patient_id=PATIENT_ID, appointment_id=APPT_ID, consultation_id=None
+            )
+        except ValidationError as exc:
+            assert exc.message_key == "reference.invalid"
+
+        transport = _FakeTransport()
+        transport.consultation_exists = True
+        client = ClinicalApiClient(transport)
+        view_mismatch = await verified_start_and_reload(
+            client, patient_id=None, appointment_id=uuid4(), note="Draft", is_current=None
+        )
+        assert view_mismatch == (None, None, ("clinical.ui.context_mismatch", "CONTEXT_MISMATCH"))
+        dropped = await verified_load_consultation(
+            client,
+            consultation_id=CONS_ID,
+            req_patient=PATIENT_ID,
+            expected_appointment_id=APPT_ID,
+            req_appt=APPT_ID,
+            is_current=lambda: False,
+        )
+        assert dropped == (None, None)
+        stale = await verified_load_consultation(
+            client,
+            consultation_id=CONS_ID,
+            req_patient=PATIENT_ID,
+            expected_appointment_id=APPT_ID,
+            req_appt=uuid4(),
+            is_current=lambda: True,
+        )
+        assert stale == (None, ("clinical.ui.context_mismatch", "CONTEXT_MISMATCH"))
+
+    asyncio.run(run())

@@ -18,6 +18,10 @@ from clinic_management.application.contracts.visit import (
     ServiceSnapshot,
 )
 from clinic_management.desktop.clients.clinical import ClinicalApiClient
+from clinic_management.desktop.panels._clinical_verification import (
+    verified_load_consultation,
+    verified_start_and_reload,
+)
 from clinic_management.domain.clinical.enums import ConsultationStatus
 from clinic_management.domain.clinical.prescription import PrescriptionItem
 from clinic_management.domain.shared.errors import (
@@ -125,6 +129,7 @@ class ClinicalPresenter:
         appointment_id: UUID | None = None,
         status_key: str | None = None,
         error_code: str | None = None,
+        loading: bool = False,
     ) -> ClinicalViewState:
         """Clear clinical content unconditionally when switching context or signing out."""
         next_state = ClinicalViewState(
@@ -132,6 +137,7 @@ class ClinicalPresenter:
             appointment_id=appointment_id,
             status_key=status_key,
             error_code=error_code,
+            loading=loading,
         )
         self.state = next_state
         if self.is_current is None or self.is_current():
@@ -155,29 +161,57 @@ class ClinicalPresenter:
         unique = tuple(dict.fromkeys(service_ids))
         return self._emit(replace(self.state, selected_service_ids=unique))
 
+    def _emit_consultation(
+        self,
+        view: ConsultationView,
+        *,
+        patient_id: UUID | None,
+        status_key: str,
+        receipt: CommandReceipt | None = None,
+        history: Page[ClinicalEntrySummary] | None = None,
+    ) -> ClinicalViewState:
+        """Publish loaded consultation snapshot cleanly on the active state."""
+        return self._emit(
+            replace(
+                self.state,
+                patient_id=patient_id,
+                appointment_id=view.appointment_id,
+                consultation=view,
+                local_note=view.note,
+                history=history if history is not None else self.state.history,
+                stale_conflict=False,
+                loading=False,
+                dirty=False,
+                last_refreshed_at=datetime.now(UTC),
+                server_note_snapshot=None,
+                error_code=None,
+                status_key=status_key,
+                last_receipt=receipt if receipt is not None else self.state.last_receipt,
+            )
+        )
+
     async def start_consultation(
         self, appointment_id: UUID, note: str, *, patient_id: UUID | None = None
     ) -> ClinicalViewState:
-        """Start an assigned draft consultation and immediately load its authoritative view."""
+        """Verify checked-in encounter assignment, start draft and load authoritative view."""
+        target_patient = patient_id if patient_id is not None else self.state.patient_id
         try:
-            receipt = await self.client.start_consultation(appointment_id, note)
-            view = await self.client.get_consultation(receipt.resource_id)
-            return self._emit(
-                replace(
-                    self.state,
-                    patient_id=patient_id if patient_id is not None else self.state.patient_id,
-                    appointment_id=appointment_id,
-                    consultation=view,
-                    local_note=view.note,
-                    stale_conflict=False,
-                    loading=False,
-                    dirty=False,
-                    last_refreshed_at=datetime.now(UTC),
-                    server_note_snapshot=None,
-                    error_code=None,
-                    status_key="clinical.ui.consultation_started",
-                    last_receipt=receipt,
+            receipt, view, err = await verified_start_and_reload(
+                self.client,
+                patient_id=target_patient,
+                appointment_id=appointment_id,
+                note=note,
+                is_current=self.is_current,
+            )
+            if receipt is None or view is None:
+                return (
+                    self.reset_context(status_key=err[0], error_code=err[1]) if err else self.state
                 )
+            return self._emit_consultation(
+                view,
+                patient_id=target_patient,
+                status_key="clinical.ui.consultation_started",
+                receipt=receipt,
             )
         except ClinicError as exc:
             return self._record_error(exc)
@@ -191,45 +225,32 @@ class ClinicalPresenter:
     ) -> ClinicalViewState:
         """Load authoritative consultation and validate encounter consistency before emit."""
         if expected_patient_id is not None and expected_appointment_id is None:
-            return self._emit(
-                ClinicalViewState(
-                    status_key="clinical.ui.context_mismatch",
-                    error_code="CONTEXT_MISMATCH",
-                )
+            return self.reset_context(
+                status_key="clinical.ui.context_mismatch", error_code="CONTEXT_MISMATCH"
             )
+        req_patient = (
+            expected_patient_id if expected_patient_id is not None else self.state.patient_id
+        )
+        req_appt = (
+            expected_appointment_id
+            if expected_appointment_id is not None
+            else self.state.appointment_id
+        )
         try:
-            view = await self.client.get_consultation(consultation_id)
-            req_appt = (
-                expected_appointment_id
-                if expected_appointment_id is not None
-                else self.state.appointment_id
+            view, err = await verified_load_consultation(
+                self.client,
+                consultation_id=consultation_id,
+                req_patient=req_patient,
+                expected_appointment_id=expected_appointment_id,
+                req_appt=req_appt,
+                is_current=self.is_current,
             )
-            if req_appt is not None and view.appointment_id != req_appt:
-                return self._emit(
-                    ClinicalViewState(
-                        status_key="clinical.ui.context_mismatch",
-                        error_code="CONTEXT_MISMATCH",
-                    )
+            if view is None:
+                return (
+                    self.reset_context(status_key=err[0], error_code=err[1]) if err else self.state
                 )
-            return self._emit(
-                replace(
-                    self.state,
-                    patient_id=(
-                        expected_patient_id
-                        if expected_patient_id is not None
-                        else self.state.patient_id
-                    ),
-                    appointment_id=view.appointment_id,
-                    consultation=view,
-                    local_note=view.note,
-                    stale_conflict=False,
-                    loading=False,
-                    dirty=False,
-                    last_refreshed_at=datetime.now(UTC),
-                    server_note_snapshot=None,
-                    error_code=None,
-                    status_key="clinical.ui.consultation_loaded",
-                )
+            return self._emit_consultation(
+                view, patient_id=req_patient, status_key="clinical.ui.consultation_loaded"
             )
         except ClinicError as exc:
             return self._record_error(exc)
@@ -260,20 +281,11 @@ class ClinicalPresenter:
         try:
             receipt = await self.client.save_note(current.consultation_id, note, current.version)
             refreshed = await self.client.get_consultation(current.consultation_id)
-            return self._emit(
-                replace(
-                    self.state,
-                    consultation=refreshed,
-                    local_note=refreshed.note,
-                    stale_conflict=False,
-                    loading=False,
-                    dirty=False,
-                    last_refreshed_at=datetime.now(UTC),
-                    server_note_snapshot=None,
-                    error_code=None,
-                    status_key="clinical.ui.note_saved",
-                    last_receipt=receipt,
-                )
+            return self._emit_consultation(
+                refreshed,
+                patient_id=self.state.patient_id,
+                status_key="clinical.ui.note_saved",
+                receipt=receipt,
             )
         except ConflictError as exc:
             return self._emit(
@@ -311,21 +323,12 @@ class ClinicalPresenter:
                 if self.state.patient_id is not None
                 else self.state.history
             )
-            return self._emit(
-                replace(
-                    self.state,
-                    consultation=refreshed,
-                    local_note=refreshed.note,
-                    history=history,
-                    stale_conflict=False,
-                    loading=False,
-                    dirty=False,
-                    last_refreshed_at=datetime.now(UTC),
-                    server_note_snapshot=None,
-                    error_code=None,
-                    status_key="clinical.ui.consultation_finalized",
-                    last_receipt=receipt,
-                )
+            return self._emit_consultation(
+                refreshed,
+                patient_id=self.state.patient_id,
+                status_key="clinical.ui.consultation_finalized",
+                receipt=receipt,
+                history=history,
             )
         except ConflictError as exc:
             return self._emit(
@@ -419,6 +422,7 @@ class ClinicalPresenter:
                     self.state,
                     patient_id=patient_id,
                     history=page,
+                    loading=False,
                     error_code=None,
                 )
             )
@@ -437,7 +441,8 @@ class ClinicalPresenter:
         """Load billing-safe active service descriptions and DZD prices."""
         try:
             page = await self.client.list_services()
-            return self._emit(replace(self.state, services=page.items, error_code=None))
+            st = replace(self.state, services=page.items, loading=False, error_code=None)
+            return self._emit(st)
         except ClinicError as exc:
             return self._record_error(exc)
 
@@ -479,13 +484,8 @@ class ClinicalPresenter:
             return self._record_error(exc)
         current = self.state.consultation
         if current is None or remote.version == current.version:
-            return self._emit(
-                replace(
-                    self.state,
-                    last_refreshed_at=datetime.now(UTC),
-                    loading=False,
-                )
-            )
+            now = datetime.now(UTC)
+            return self._emit(replace(self.state, last_refreshed_at=now, loading=False))
         return self._emit(
             replace(
                 self.state,

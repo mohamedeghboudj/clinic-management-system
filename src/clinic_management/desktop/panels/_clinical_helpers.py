@@ -118,7 +118,7 @@ class JobsLike(Protocol):
         ...
 
 
-class HostLike(Protocol):
+class HostLike[SelT: SelectionLike](Protocol):
     """Structural match for M1's shared desktop ``Host`` interface."""
 
     @property
@@ -131,11 +131,11 @@ class HostLike(Protocol):
         """Return active verified session and epoch."""
         ...
 
-    def current(self) -> SelectionLike:
+    def current(self) -> SelT:
         """Return current shared desktop selection."""
         ...
 
-    def select(self, value: SelectionLike) -> None:
+    def select(self, value: SelT) -> None:
         """Replace shared desktop selection on the Tk thread."""
         ...
 
@@ -240,17 +240,27 @@ DENIED_OR_UNAVAILABLE_CODES = frozenset(
         "UNAUTHENTICATED",
         "NOT_FOUND",
         "CONTEXT_MISMATCH",
+        "CONTEXT_UNAVAILABLE",
     }
 )
 
 
+_VERIFICATION_STATUS: dict[str, StatusDisplay] = {
+    "CONTEXT_MISMATCH": StatusDisplay(
+        text="[! Error] Encounter mismatch — reselect patient and appointment",
+        kind="error",
+    ),
+    "CONTEXT_UNAVAILABLE": StatusDisplay(
+        text="[! Error] Encounter verification unavailable — reload or reselect visit",
+        kind="warning",
+    ),
+}
+
+
 def describe_clinical_state(state: ClinicalViewState) -> StatusDisplay:
     """Derive single text+symbol status summary from ``ClinicalViewState``."""
-    if state.error_code == "CONTEXT_MISMATCH":
-        return StatusDisplay(
-            text="[! Error] Encounter mismatch — reselect patient and appointment",
-            kind="error",
-        )
+    if state.error_code in _VERIFICATION_STATUS:
+        return _VERIFICATION_STATUS[state.error_code]
     if (
         state.error_code in DENIED_OR_UNAVAILABLE_CODES
         or state.status_key == "access.permission_denied"
@@ -343,23 +353,26 @@ def selected_indices(listbox: tk.Listbox) -> tuple[int, ...]:
     return tuple(int(idx) for idx in raw)
 
 
-def build_service_handoff_selection(
-    current: SelectionLike,
+def build_service_handoff_selection[SelT: SelectionLike](
+    current: SelT,
     *,
     patient_id: UUID,
     appointment_id: UUID,
     consultation_id: UUID,
     service_ids: tuple[UUID, ...],
-) -> SelectionLike:
+) -> SelT:
     """Build immutable selection with validated encounter references and distinct services."""
     unique = tuple(dict.fromkeys(service_ids))
     builder = cast("_SelectionBuilder", type(current))
-    return builder(
-        patient_id=patient_id,
-        appointment_id=appointment_id,
-        consultation_id=consultation_id,
-        service_ids=unique,
-        invoice_id=None,
+    return cast(
+        "SelT",
+        builder(
+            patient_id=patient_id,
+            appointment_id=appointment_id,
+            consultation_id=consultation_id,
+            service_ids=unique,
+            invoice_id=None,
+        ),
     )
 
 

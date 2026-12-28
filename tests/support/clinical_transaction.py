@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date
 from hashlib import sha256
 from hmac import compare_digest
-from typing import Self
+from typing import Any, Protocol, Self
 from uuid import UUID
 
 from clinic_management.application.contracts.paging import Page, PageRequest
@@ -34,12 +35,15 @@ from clinic_management.application.ports.visit_transaction import (
     ReceiptRepository,
     VisitTransaction,
 )
+from clinic_management.domain.access.enums import Role
+from clinic_management.domain.access.principal import Principal
+from clinic_management.domain.clinical.consultation import Consultation
 from clinic_management.domain.people.doctor_profile import DoctorProfile
 from clinic_management.domain.people.staff_profile import StaffProfile
 from clinic_management.domain.scheduling.appointment import Appointment
 from clinic_management.domain.scheduling.enums import AppointmentStatus
 from clinic_management.domain.shared.entity import Entity
-from clinic_management.domain.shared.errors import ConflictError
+from clinic_management.domain.shared.errors import ConflictError, NotFoundError
 from clinic_management.domain.shared.time_slot import TimeSlot
 from tests.support.clinical_fakes import (
     EntryWrapper,
@@ -346,3 +350,53 @@ def memory_patient_assigned_staff(
                 if doc is not None:
                     staff_ids.add(doc.staff_id)
     return frozenset(staff_ids)
+
+
+def memory_appointment_context(
+    store: MemoryStore,
+    actor: Principal,
+    appointment_id: UUID,
+) -> dict[str, object]:
+    """Resolve #74 ``GET /appointments/{id}/context`` payload from ``MemoryStore``."""
+    appt = InMemoryAppointmentRepository(store).get(actor.clinic_id, appointment_id)
+    doc = (
+        InMemoryStaffRepository(store).get_doctor(actor.clinic_id, appt.doctor_id)
+        if appt is not None and actor.staff_id is not None and actor.has_role(Role.DOCTOR)
+        else None
+    )
+    if appt is None or doc is None or doc.staff_id != actor.staff_id:
+        raise NotFoundError(code="NOT_FOUND", message_key="reference.not_found")
+    cons = next(
+        (
+            c
+            for c in store.read_collection("consultations").values()
+            if isinstance(c, Consultation)
+            and c.clinic_id == actor.clinic_id
+            and c.appointment_id == appt.id
+        ),
+        None,
+    )
+    return {
+        "appointment_id": str(appt.id),
+        "patient_id": str(appt.patient_id),
+        "status": appt.status.value,
+        "consultation_id": str(cons.id) if cons is not None else None,
+    }
+
+
+class _WorkflowProto(Protocol):
+    """Subset of ``ClinicalService`` needed to open an in-memory transaction."""
+
+    def _transactions(self, *, clinic_id: UUID) -> AbstractContextManager[Any]:
+        """Enter clinic-scoped in-memory transaction."""
+        ...
+
+
+def memory_workflow_appointment_context(
+    workflow: _WorkflowProto,
+    actor: Principal,
+    appointment_id: UUID,
+) -> dict[str, object]:
+    """Resolve #74 appointment context through a clinical workflow's transaction factory."""
+    with workflow._transactions(clinic_id=actor.clinic_id) as tx:
+        return memory_appointment_context(tx.clinical.store, actor, appointment_id)

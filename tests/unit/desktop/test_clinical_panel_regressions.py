@@ -28,7 +28,10 @@ from clinic_management.domain.clinical.enums import ConsultationStatus
 from clinic_management.domain.scheduling.appointment import Appointment
 from clinic_management.domain.shared.errors import AuthenticationError, ClinicError, ConflictError
 from clinic_management.domain.shared.time_slot import TimeSlot
-from tests.support.clinical_transaction import InMemoryAppointmentRepository
+from tests.support.clinical_transaction import (
+    InMemoryAppointmentRepository,
+    memory_workflow_appointment_context,
+)
 from tests.unit.application import test_clinical_workflow as _cw
 
 PATIENT_ID, APPT_ID = _cw.PATIENT_ID, _cw.APPT_ID
@@ -163,6 +166,7 @@ class _ClinicalBridge:
 
     def __init__(self, workflow: ClinicalService, principal: Principal) -> None:
         """Bind handlers to a fixed staff principal."""
+        self.workflow = workflow
         self.handlers = ClinicalHttpHandlers(workflow)
         self.principal = principal
         self.calls: list[tuple[str, str]] = []
@@ -197,11 +201,21 @@ class _ClinicalBridge:
             headers["If-Match"] = f'"{version}"'
         parts = [p for p in path.split("/") if p]
         keys = {
+            "appointments": "appointment_id",
             "consultations": "consultation_id",
             "clinical-entries": "entry_id",
             "patients": "patient_id",
         }
         match = {keys[parts[0]]: parts[1]} if len(parts) >= 2 and parts[0] in keys else {}
+        if (
+            method == "GET"
+            and len(parts) == 3
+            and parts[0] == "appointments"
+            and parts[2] == "context"
+        ):
+            return memory_workflow_appointment_context(
+                self.workflow, self.principal, UUID(parts[1])
+            )
         res = await self._call(method, parts, _Req(headers, match, json.dumps(body or {})))
         return dict(res.body)
 
@@ -403,10 +417,8 @@ def test_navigation_guard_preserves_host_selection_and_handles_reversed_replies(
             host.select(_Sel(PATIENT_ID, APPT_B))
             assert host.current() == _Sel(PATIENT_ID, APPT_ID, cons_id)
             host.select(_Sel(PATIENT_B, APPT_B))
-            assert (
-                host.current() == _Sel(PATIENT_B, APPT_B)
-                and panel.view_frame.reason_var.get() == ""
-            )
+            assert host.current() == _Sel(PATIENT_B, APPT_B)
+            assert panel.view_frame.reason_var.get() == ""
             assert panel.widgets.rx_vars["name"].get() == "" and not confirm_log
             panel.show(_Sel(PATIENT_ID, APPT_ID, cons_id))
             host.select(_Sel(PATIENT_B, APPT_B))
@@ -449,12 +461,9 @@ def test_inconsistent_encounter_reference_is_rejected_without_rendering() -> Non
                 r_host.jobs.drain()
                 nt = p_res.view_frame.note_text
                 assert p_res.state.consultation is None and p_res.state.local_note == ""
-                assert (
-                    "Patient A confidential" not in nt.get("1.0", "end")
-                    and str(nt.cget("state")) == "disabled"
-                )
-                if exp_code is not None:
-                    assert p_res.state.error_code == exp_code
+                txt = nt.get("1.0", "end")
+                assert "Patient A confidential" not in txt and str(nt.cget("state")) == "disabled"
+                assert exp_code is None or p_res.state.error_code == exp_code
             finally:
                 p_res.close()
 
@@ -465,7 +474,7 @@ def test_handoff_publishes_created_consultation_id_and_handles_string_errors() -
         _, _, _, _, tx, host, panel = _mount_test_panel(frame)
         try:
             inv_id = uuid4()
-            host._sel = _Sel(patient_id=PATIENT_ID, appointment_id=APPT_ID, invoice_id=inv_id)
+            host._sel = _Sel(PATIENT_ID, APPT_ID, None, (), inv_id)
             _step(host, lambda: panel.show(host.current()))
             _step(host, lambda: panel.start("Ready for billing handoff"))
             _step(host, panel.finalize)
@@ -474,14 +483,14 @@ def test_handoff_publishes_created_consultation_id_and_handles_string_errors() -
             panel.widgets.services_list.selection_set(0)
             panel._confirm = lambda _t, _m: False
             panel.widgets.confirm_services_btn.invoke()
-            assert host.current().invoice_id == inv_id and host.current().service_ids == ()
+            assert host.current().invoice_id == inv_id and not host.current().service_ids
             panel._confirm = lambda _t, _m: True
             panel.widgets.confirm_services_btn.invoke()
             pub = host.current()
             assert pub == _Sel(PATIENT_ID, APPT_ID, cons_id, (svc_id,), None)
-            calls_before = len(tx.calls)
+            before = len(tx.calls)
             _step(host, lambda: panel.show(pub))
-            assert len(tx.calls) == calls_before
+            assert len(tx.calls) == before
             tx.forced_str_error = "UNAVAILABLE"
             _step(host, lambda: panel.refresh(None))
             status = panel.widgets.status_var.get().lower()
