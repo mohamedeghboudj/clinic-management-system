@@ -4,8 +4,13 @@ BEGIN;
 SET LOCAL search_path = clinic_app, pg_catalog;
 DO $test$
 BEGIN
-    ASSERT (SELECT count(*) = 31 FROM information_schema.tables
+    ASSERT (SELECT count(*) = 33 FROM information_schema.tables
             WHERE table_schema = 'clinic_app' AND table_type = 'BASE TABLE');
+    ASSERT (SELECT count(*) = 2 FROM pg_class
+            WHERE relnamespace = 'clinic_app'::regnamespace AND relrowsecurity
+            AND relname IN ('revoked_session','account_invalidation'));
+    ASSERT NOT has_table_privilege('anon','revoked_session','SELECT');
+    ASSERT NOT has_table_privilege('authenticated','account_invalidation','SELECT');
     ASSERT NOT has_schema_privilege('anon','clinic_app','USAGE');
     ASSERT NOT has_schema_privilege('authenticated','clinic_app','USAGE');
     ASSERT NOT has_table_privilege('clinic_runtime','audit_entry','UPDATE');
