@@ -171,6 +171,7 @@ def compose(runtime: Database, identity: Resolver) -> FeatureAdapters:
             return connected.visible(actor, kind, entity)
         clinic = actor.clinic_id
         with runtime.session(clinic) as conn:
+            assigned: frozenset[UUID] = frozenset()
             if patient:
                 if PostgresPatientRepository(conn, clinic).get(clinic, entity) is None:
                     return False
@@ -182,10 +183,13 @@ def compose(runtime: Database, identity: Resolver) -> FeatureAdapters:
                     return False
                 patient_id = record.patient_id
                 permission = Permission.APPOINTMENT_READ
+                doctor = PostgresStaffRepository(conn, clinic).get_doctor(clinic, record.doctor_id)
+                if doctor and doctor.active:
+                    assigned = frozenset({doctor.staff_id})
             context = ResourceContext(
                 clinic_id=clinic,
                 patient_id=patient_id,
-                assigned_staff_ids=frozenset(),
+                assigned_staff_ids=assigned,
                 available_fields=frozenset(),
             )
             try:

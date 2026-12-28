@@ -266,10 +266,12 @@ class PostgresSchedulingResources(SchedulingResourcesReader):
         """
         self._conn = conn
 
-    def list_doctors(self, clinic_id: UUID, page: PageRequest) -> Page[BookingResource]:
+    def list_doctors(
+        self, clinic_id: UUID, page: PageRequest, *, staff_id: UUID | None = None
+    ) -> Page[BookingResource]:
         """Return a stable keyset-paginated list of active clinic doctors."""
         keyset = KeysetCursor(
-            ("active_doctors", str(clinic_id)), ("family_name", "given_name", "id")
+            ("active_doctors", str(clinic_id), str(staff_id)), ("family_name", "given_name", "id")
         )
         limit = page.limit
         if page.cursor is None:
@@ -280,8 +282,9 @@ class PostgresSchedulingResources(SchedulingResourcesReader):
                 "JOIN clinic_app.staff s ON s.clinic_id = d.clinic_id AND s.id = d.staff_id "
                 "JOIN clinic_app.person p ON p.id = s.person_id "
                 "WHERE d.clinic_id = %s AND d.active = TRUE AND s.active = TRUE "
+                "AND (%s::uuid IS NULL OR d.staff_id = %s::uuid) "
                 "ORDER BY p.family_name ASC, p.given_name ASC, d.id ASC LIMIT %s",
-                (clinic_id, limit + 1),
+                (clinic_id, staff_id, staff_id, limit + 1),
                 context="scheduling.list_doctors",
             ).fetchall()
         else:
@@ -293,9 +296,10 @@ class PostgresSchedulingResources(SchedulingResourcesReader):
                 "JOIN clinic_app.staff s ON s.clinic_id = d.clinic_id AND s.id = d.staff_id "
                 "JOIN clinic_app.person p ON p.id = s.person_id "
                 "WHERE d.clinic_id = %s AND d.active = TRUE AND s.active = TRUE "
+                "AND (%s::uuid IS NULL OR d.staff_id = %s::uuid) "
                 "AND (p.family_name, p.given_name, d.id) > (%s, %s, %s::uuid) "
                 "ORDER BY p.family_name ASC, p.given_name ASC, d.id ASC LIMIT %s",
-                (clinic_id, last_family, last_given, last_id, limit + 1),
+                (clinic_id, staff_id, staff_id, last_family, last_given, last_id, limit + 1),
                 context="scheduling.list_doctors",
             ).fetchall()
         has_more = len(rows) > limit
