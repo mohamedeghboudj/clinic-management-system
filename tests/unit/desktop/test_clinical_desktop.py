@@ -14,6 +14,10 @@ from clinic_management.application.contracts.visit import (
     ConsultationView,
 )
 from clinic_management.desktop.clients.clinical import ClinicalApiClient, JsonTransport
+from clinic_management.desktop.panels._clinical_actions import (
+    fetch_patient_lists,
+    verify_and_fetch_visit_lists,
+)
 from clinic_management.desktop.panels._clinical_dispatch import (
     EpochGuardedViewPort,
     _FailureTarget,
@@ -478,5 +482,17 @@ def test_visit_verification_edges_headless() -> None:
             is_current=lambda: True,
         )
         assert stale == (None, ("clinical.ui.context_mismatch", "CONTEXT_MISMATCH"))
+
+        pr = ClinicalPresenter(client=client, view=_ViewSpy())
+        await fetch_patient_lists(pr, None)
+        assert len(pr.state.services) == 1
+        transport.fail_denied = True
+        await fetch_patient_lists(pr, PATIENT_ID)
+        await verify_and_fetch_visit_lists(pr, PATIENT_ID, APPT_ID)
+        assert pr.state.error_code == "ACCESS_DENIED"
+        transport.fail_denied = False
+        transport.consultation_exists = False
+        await verify_and_fetch_visit_lists(pr, PATIENT_ID, APPT_ID)
+        assert len(pr.state.services) == 1
 
     asyncio.run(run())
