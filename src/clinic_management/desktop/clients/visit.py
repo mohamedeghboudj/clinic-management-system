@@ -14,12 +14,15 @@ from clinic_management.application.retry import RetryPolicy
 from clinic_management.config.desktop import DesktopSettings
 from clinic_management.domain.shared.errors import (
     AuthenticationError,
+    ClinicError,
     ConflictError,
     DependencyUnavailableError,
     NotFoundError,
     PermissionDeniedError,
     ValidationError,
 )
+
+PRIOR_WRITE_UNCERTAIN = "prior_write_uncertain"
 
 
 @dataclass(frozen=True)
@@ -63,41 +66,58 @@ class VisitClient:
 
         payload = None if body is None else json.dumps(body, allow_nan=False).encode()
         params = dict(query or {})
-        reconciling = False
+        write_uncertain = False
 
         async def send(stable: UUID | None) -> dict[str, object]:
             """Issue the immutable original command with its original version and key."""
-            headers = self.headers()
-            if stable is not None:
-                headers["Idempotency-Key"] = str(stable)
-            if version is not None:
-                headers["If-Match"] = f'"{version}"'
-            if payload is not None:
-                headers["Content-Type"] = "application/json"
-            return await self._exchange(method, path, headers, params, payload)
+            nonlocal write_uncertain
+            headers = self._request_headers(stable, version, has_body=payload is not None)
+            try:
+                return await self._exchange(method, path, headers, params, payload)
+            except DependencyUnavailableError, TimeoutError, ConnectionError:
+                write_uncertain = stable is not None
+                raise
+            except ClinicError as error:
+                if write_uncertain:
+                    raise type(error)(
+                        code=error.code,
+                        message_key=error.message_key,
+                        safe_details={**error.safe_details, PRIOR_WRITE_UNCERTAIN: "true"},
+                    ) from error
+                raise
 
         async def lookup(stable: UUID) -> dict[str, object] | None:
             """Reconcile only the original actor's visible receipt before replay."""
-            nonlocal reconciling
-            reconciling = True
             try:
                 return await self._exchange(
                     "GET", "/commands/" + str(stable), self.headers(), {}, None
                 )
             except NotFoundError:
                 return None
+            except PermissionDeniedError as error:
+                raise PermissionDeniedError(
+                    code=error.code, message_key="command.outcome.denied"
+                ) from error
 
-        try:
-            return await self.retry.run(
-                send,
-                deadline=monotonic() + self.settings.request_timeout_seconds,
-                key=key,
-                status=lookup if key else None,
-            )
-        except (PermissionDeniedError, NotFoundError) as exc:
-            if reconciling:
-                raise type(exc)(code=exc.code, message_key="command.outcome.denied") from exc
-            raise
+        return await self.retry.run(
+            send,
+            deadline=monotonic() + self.settings.request_timeout_seconds,
+            key=key,
+            status=lookup if key else None,
+        )
+
+    def _request_headers(
+        self, key: UUID | None, version: int | None, *, has_body: bool
+    ) -> dict[str, str]:
+        """Attach the original command metadata to an authenticated request."""
+        headers = self.headers()
+        if key is not None:
+            headers["Idempotency-Key"] = str(key)
+        if version is not None:
+            headers["If-Match"] = f'"{version}"'
+        if has_body:
+            headers["Content-Type"] = "application/json"
+        return headers
 
     async def _exchange(
         self,

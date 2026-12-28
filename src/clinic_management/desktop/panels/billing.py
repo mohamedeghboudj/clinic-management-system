@@ -15,11 +15,10 @@ from clinic_management.application.contracts.visit import ChangeHint, CommandRec
 from clinic_management.desktop.clients.billing import BillingClient
 from clinic_management.desktop.panels._cashier_command import (
     CashierCommand,
+    CashierWork,
     Failure,
     amount_text,
-    recover_payment,
     relevant_hint,
-    resolve,
     valid_draft_references,
 )
 from clinic_management.desktop.panels._cashier_form import (
@@ -27,13 +26,19 @@ from clinic_management.desktop.panels._cashier_form import (
     UNKNOWN,
     CashierControls,
     CashierForm,
+    invoice_actions,
     ledger_review_message,
-    payable,
     payment_held,
+)
+from clinic_management.desktop.panels._cashier_references import (
+    CashierInvoice,
+    bind_references,
+    read_invoice,
+    read_visit,
 )
 from clinic_management.desktop.presenters.billing import BillingPresenter, InvoicePresentation
 from clinic_management.desktop.views.billing import BillingView, BillingViewModel, BillingViewState
-from clinic_management.domain.billing.enums import InvoiceStatus, PaymentMethod
+from clinic_management.domain.billing.enums import PaymentMethod
 
 if TYPE_CHECKING:
     # #65 owns this module. The published interface has no runtime role in this adapter.
@@ -43,7 +48,8 @@ if TYPE_CHECKING:
         Selection,
     )
 
-_EMPTY = "Select a visit with services to bill, or open a known invoice reference."
+
+_EMPTY = "Select a visit with services to bill, load a finalized consultation, or open an invoice."
 _DENIED = "Billing details are unavailable for this selection."
 _RELOAD = "Could not load current billing details. Refresh to try again."
 
@@ -62,6 +68,7 @@ class CashierPanel:
         session = host.session
         self._scope = (session.epoch, session.principal)
         self._client = BillingClient(session.client)
+        self._references = bind_references(session.client)
         self._locale: str = session.client.settings.locale
         self._view = BillingView(self._client, BillingPresenter())
         self._selection: Selection | None = None
@@ -69,11 +76,13 @@ class CashierPanel:
         self._message = _EMPTY
         self._pending: CashierCommand | None = None
         self._command_selection: Selection | None = None
-        self._receipts: dict[UUID, list[str]] = {}
+        self._ledger: CashierInvoice | None = None
         self._reviewed_payment_version: int | None = None
-        self._job: object | None = None
-        self._cancel: Callable[[], None] | None = None
-        self._refresh_queued: bool | None = None
+        self._work = CashierWork(
+            host.jobs,
+            self._current,
+            lambda reconnect: self.refresh(None) if reconnect else self._load(),
+        )
         self._confirming = False
         self._denied = False
         self._closed = False
@@ -84,12 +93,15 @@ class CashierPanel:
         """Discard the old projection and load the newly selected invoice."""
         if not self._active() or self._selection == value:
             return
-        self._stop_job()
+        self._work.stop()
         self._selection = value
         self._denied = False
+        self._ledger = None
         self._reviewed_payment_version = None
         self._form.clear_inputs()
         self._form.inputs["invoice"].set(str(value.invoice_id or ""))
+        self._form.inputs["consultation_ref"].set(str(value.consultation_id or ""))
+        self._form.inputs["service_refs"].set(", ".join(map(str, value.service_ids)))
         self._message = _EMPTY
         self._model = BillingViewModel(BillingViewState.READY, invoice_id=value.invoice_id)
         if value.invoice_id is None:
@@ -104,22 +116,30 @@ class CashierPanel:
         invoice_id = self._selection.invoice_id
         if hint is not None and not relevant_hint(hint, invoice_id):
             return
-        if self._job is not None:
-            self._refresh_queued = bool(self._refresh_queued) or hint is None
+        if self._work.busy:
+            self._work.refresh_queued = bool(self._work.refresh_queued) or hint is None
         elif hint is None and self._matching_command():
             self.recover()
         elif invoice_id is not None:
             self._load()
 
-    def draft(self, value: Selection | None = None) -> None:
+    def draft(
+        self,
+        value: Selection | None = None,
+        *,
+        entered: tuple[UUID | None, tuple[UUID, ...]] | None = None,
+    ) -> None:
         """Submit the selected visit references without client-supplied prices."""
         value = self._selection if value is None else value
         if value is None or value != self._selection or value.invoice_id is not None:
             return
-        if not self._ready_to_write():
+        if not self._ready_to_write() or self._references is None:
             return
         patient, consultation = value.patient_id, value.consultation_id
         services = value.service_ids
+        if entered is not None and entered != (consultation, services):
+            self.notice("Load the finalized consultation and service references before drafting.")
+            return
         if (
             not isinstance(patient, UUID)
             or not isinstance(consultation, UUID)
@@ -131,7 +151,7 @@ class CashierPanel:
 
     def issue(self, due_on: date) -> None:
         """Issue a draft using the version observed in the authorized projection."""
-        invoice = self._writable_invoice(InvoiceStatus.DRAFT)
+        invoice = self._writable_invoice("issue")
         if invoice is None:
             return
         if not self._confirm(
@@ -144,12 +164,8 @@ class CashierPanel:
 
     def pay(self, amount: Decimal, method: str) -> None:
         """Confirm the exact amount and capture a new payment intent once."""
-        invoice = self._writable_invoice(InvoiceStatus.ISSUED)
-        if (
-            invoice is None
-            or not payable(invoice)
-            or payment_held(invoice, self._reviewed_payment_version)
-        ):
+        invoice = self._writable_invoice("pay")
+        if invoice is None:
             return
         try:
             value = amount_text(amount)
@@ -164,8 +180,8 @@ class CashierPanel:
 
     def confirm_ledger_review(self) -> None:
         """Require a cashier to verify prior activity in the approved ledger before paying."""
-        invoice = self._writable_invoice(InvoiceStatus.ISSUED)
-        if invoice is None or not payment_held(invoice, self._reviewed_payment_version):
+        invoice = self._writable_invoice("review_ledger")
+        if invoice is None:
             return
         if not self._confirm("Confirm ledger review", ledger_review_message(invoice), invoice):
             return
@@ -175,13 +191,13 @@ class CashierPanel:
 
     def reverse(self, payment_id: UUID, amount: Decimal, reason: str) -> None:
         """Confirm a reversal against a receipt known to belong to this invoice."""
-        invoice = self._writable_invoice(InvoiceStatus.ISSUED)
-        if invoice is None:
+        invoice = self._writable_invoice("reverse")
+        if invoice is None or self._ledger is None:
             return
-        invoice_id = UUID(invoice.invoice_id)
         reference = str(payment_id)
         reason = reason.strip()
-        if not reason or not self._selected_receipt(invoice_id, reference):
+        payment = self._ledger.payment(reference)
+        if not reason or payment is None or reference != self._form.inputs["receipt"].get():
             self.notice("Select a payment receipt for this invoice and enter a reason.")
             return
         try:
@@ -189,38 +205,33 @@ class CashierPanel:
         except ValueError as error:
             self.notice(str(error))
             return
-        if not self._confirm(
-            "Confirm reversal",
-            f"Reverse {value} DZD?\n\nReceipt {reference}\nReason: {reason}",
-            invoice,
-        ) or not self._selected_receipt(invoice_id, reference):
+        if amount > payment.remaining:
+            self.notice(
+                f"Reversal rejected. The payment has {payment.remaining:.2f} DZD remaining."
+            )
+            return
+        if (
+            not self._confirm(
+                "Confirm reversal",
+                f"Reverse {value} DZD?\n\nReceipt {reference}\nReason: {reason}",
+                invoice,
+            )
+            or reference != self._form.inputs["receipt"].get()
+        ):
             return
         self._send(CashierCommand.reverse(self._client, invoice, payment_id, value, reason))
-
-    def _selected_receipt(self, invoice_id: UUID, reference: str) -> bool:
-        """Check the active receipt choice against the receipts known for this invoice."""
-        receipts = self._receipts.get(invoice_id, ())
-        return reference in receipts and self._form.inputs["receipt"].get() == reference
 
     def recover(self) -> None:
         """Check the retained key without submitting any replacement write."""
         command = self._pending
-        if command is None or not self._current() or self._job or not self._matching_command():
+        if (
+            command is None
+            or not self._current()
+            or self._work.busy
+            or not self._matching_command()
+        ):
             return
-        if command.operation == "pay" and command.invoice_id is not None:
-            self._submit(
-                partial(
-                    recover_payment,
-                    self._client,
-                    self._view,
-                    command,
-                    command.invoice_id,
-                    self._locale,
-                ),
-                self._payment_recovered,
-            )
-        else:
-            self._submit(partial(self._client.command_status, command.key), self._acknowledged)
+        self._submit(partial(self._client.command_status, command.key), self._acknowledged)
 
     def render(self, model: BillingViewModel) -> None:
         """Render a safe projection with actions derived from the current state."""
@@ -230,29 +241,27 @@ class CashierPanel:
         self._model = replace(model, pending_payment_key=pending_key)
         value = self._selection
         invoice = model.presentation
-        references = ("", "", "")
+        patient = ""
         if value is not None and not self._denied and (invoice or value.invoice_id is None):
-            references = (
-                invoice.patient_id if invoice else str(value.patient_id or ""),
-                str(value.consultation_id or ""),
-                ", ".join(map(str, value.service_ids)),
-            )
-        receipts = tuple(self._receipts.get(UUID(invoice.invoice_id), ())) if invoice else ()
+            patient = invoice.patient_id if invoice else str(value.patient_id or "")
+        ledger = self._ledger if invoice else None
         controls = CashierControls(
             closed=self._closed,
-            busy=self._job is not None,
+            busy=self._work.busy,
             denied=self._denied,
             pending=command.operation if command else None,
             matching=matching,
-            held=invoice is not None and payment_held(invoice, self._reviewed_payment_version),
-            can_draft=value is not None and value.invoice_id is None,
+            held=ledger is not None and payment_held(ledger, self._reviewed_payment_version),
+            can_draft=self._references is not None
+            and value is not None
+            and value.invoice_id is None,
         )
         self._form.render(
             invoice,
-            references=references,
-            receipts=receipts,
-            enabled=controls.enabled(invoice, receipts),
-            message=controls.status(self._message),
+            patient=patient,
+            payments=ledger.payments if ledger else (),
+            enabled=controls.enabled(ledger),
+            message=controls.status(self._message, ledger),
         )
 
     def close(self) -> None:
@@ -260,11 +269,11 @@ class CashierPanel:
         if self._closed:
             return
         self._closed = True
-        self._stop_job()
+        self._work.stop()
         self._pending = None
         self._command_selection = None
         self._selection = None
-        self._receipts.clear()
+        self._ledger = None
         self._reviewed_payment_version = None
         self._message = ""
         self._form.clear_inputs()
@@ -285,66 +294,42 @@ class CashierPanel:
         """Reject actions for a selection the host has already replaced."""
         return self._active() and bool(self._selection == self._host.current())
 
-    def _stop_job(self) -> None:
-        """Invalidate completion before asking the host to cancel its local wait."""
-        cancel, self._cancel = self._cancel, None
-        self._job = None
-        self._refresh_queued = None
-        if cancel is not None:
-            cancel()
-
     def _submit[T](
         self, work: Callable[[], Awaitable[T]], done: Callable[[T], None], *, sending: bool = False
     ) -> None:
-        """Submit plain asynchronous work and gate both callbacks by job and session."""
-        ticket = self._job = object()
+        """Start a guarded job with the current cashier status."""
         state = BillingViewState.LOADING
         if self._pending is not None:
             state = BillingViewState.SAVING if sending else BillingViewState.RECOVERING
-        self.render(replace(self._model, state=state))
-
-        def received(result: T | Failure) -> None:
-            """Accept only the current job and drain one queued invalidation."""
-            if not self._current() or self._job is not ticket:
-                return
-            self._job = self._cancel = None
-            if isinstance(result, Failure):
-                self._failed(result, sending=sending)
-            else:
-                done(result)
-            if self._refresh_queued is not None and self._job is None and self._current():
-                reconnect, self._refresh_queued = self._refresh_queued, None
-                if reconnect:
-                    self.refresh(None)
-                else:
-                    self._load()
-
-        def failed(_code: str) -> None:
-            """Report a worker failure without rendering transport details."""
-            received(Failure.UNAVAILABLE)
-
-        cancel: Callable[[], None] = self._host.jobs.submit(
-            partial(resolve, work), received, failed
+        self._work.submit(
+            work,
+            done,
+            partial(self._failed, sending=sending),
+            partial(self.render, replace(self._model, state=state)),
         )
-        if self._job is ticket:
-            self._cancel = cancel
 
     def _load(self) -> None:
         """Reload both authorized reads for the current selection."""
         value = self._selection
         if value is None or value.invoice_id is None:
             return
-        self._refresh_queued = None
-        self._submit(partial(self._view.read, value.invoice_id, locale=self._locale), self._loaded)
+        self._work.refresh_queued = None
+        self._submit(self._read(value.invoice_id), self._loaded)
 
-    def _loaded(self, invoice: InvoicePresentation) -> None:
+    def _read(self, invoice_id: UUID) -> Callable[[], Awaitable[CashierInvoice]]:
+        """Bind one invoice ID to an authorized worker read."""
+        return partial(read_invoice, self._view, self._references, invoice_id, self._locale)
+
+    def _loaded(self, ledger: CashierInvoice) -> None:
         """Publish authorized data only if it matches the selected patient."""
+        invoice = ledger.invoice
         if not self._matches_patient(invoice):
             self._failed(Failure.DENIED)
             return
         if self._denied or self._message in {_EMPTY, _RELOAD}:
             self._message = ""
         self._denied = False
+        self._ledger = ledger
         self.render(BillingViewModel(BillingViewState.READY, UUID(invoice.invoice_id), invoice))
 
     def _send(self, command: CashierCommand) -> None:
@@ -359,34 +344,26 @@ class CashierPanel:
             self._unknown()
             return
         invoice_id = command.invoice_id or receipt.resource_id
-        self._refresh_queued = None
-        self._submit(
-            partial(self._view.read, invoice_id, locale=self._locale),
-            partial(self._settled, receipt),
-        )
+        self._work.refresh_queued = None
+        self._submit(self._read(invoice_id), partial(self._settled, receipt))
 
-    def _payment_recovered(self, result: tuple[CommandReceipt, InvoicePresentation] | None) -> None:
-        """Keep Pay locked when the bounded recovery has no matching result."""
-        if result is None:
-            self._unknown()
-        else:
-            self._settled(*result)
-
-    def _settled(self, receipt: CommandReceipt, invoice: InvoicePresentation) -> None:
+    def _settled(self, receipt: CommandReceipt, ledger: CashierInvoice) -> None:
         """Unlock writes only after matching receipt and current invoice are verified."""
         command, value = self._pending, self._selection
         if command is None or value is None:
             return
+        invoice = ledger.invoice
         if not self._matches_patient(invoice):
             self._failed(Failure.DENIED)
             return
-        if invoice.version < receipt.resource_version:
+        if invoice.version < receipt.resource_version or (
+            command.operation == "pay" and ledger.payment(str(receipt.resource_id)) is None
+        ):
             self._unknown()
             return
         self._pending, self._command_selection = None, None
         invoice_id = UUID(invoice.invoice_id)
         if command.operation == "pay":
-            self._receipts.setdefault(invoice_id, []).append(str(receipt.resource_id))
             self._reviewed_payment_version = receipt.resource_version
             self._form.inputs["amount"].set("")
         elif command.operation == "reverse":
@@ -398,13 +375,8 @@ class CashierPanel:
             self._selection = replace(value, invoice_id=invoice_id)
             self._form.inputs["invoice"].set(str(invoice_id))
             self._host.select(self._selection)
-        self._message = {
-            "draft": "Draft created.",
-            "issue": "Invoice issued.",
-            "pay": f"Payment confirmed for {command.amount} DZD.",
-            "reverse": "Payment reversal confirmed.",
-        }[command.operation]
-        self._loaded(invoice)
+        self._message = command.success_message()
+        self._loaded(ledger)
 
     def _failed(self, failure: Failure, *, sending: bool = False) -> None:
         """Apply server denials, conflicts and unresolved outcomes safely."""
@@ -425,6 +397,7 @@ class CashierPanel:
         elif self._pending is not None:
             self._unknown()
         else:
+            self._ledger = None
             self._message = _RELOAD
             self.render(BillingViewModel(BillingViewState.ERROR))
 
@@ -432,14 +405,14 @@ class CashierPanel:
         """Remove details and receipt choices when access can no longer be confirmed."""
         self._denied = True
         self._reviewed_payment_version = None
-        if self._selection is not None and self._selection.invoice_id is not None:
-            self._receipts.pop(self._selection.invoice_id, None)
+        self._ledger = None
         self._form.clear_inputs()
         self._message = f"{_DENIED} {UNKNOWN}" if self._pending else _DENIED
         self.render(BillingViewModel(BillingViewState.ERROR))
 
     def _unknown(self) -> None:
         """Hide stale financial values while preserving the original command."""
+        self._ledger = None
         self.render(BillingViewModel(BillingViewState.RECOVERING))
 
     def _matches_patient(self, invoice: InvoicePresentation) -> bool:
@@ -461,13 +434,20 @@ class CashierPanel:
     def _ready_to_write(self) -> bool:
         """Require an idle authorized context with no unresolved command."""
         return self._current() and not (
-            self._denied or self._job or self._pending or self._confirming
+            self._denied or self._work.busy or self._pending or self._confirming
         )
 
-    def _writable_invoice(self, status: InvoiceStatus) -> InvoicePresentation | None:
-        """Use the observed version from a ready invoice of the requested status."""
-        invoice = self._model.presentation
-        return invoice if self._ready_to_write() and invoice and invoice.status == status else None
+    def _writable_invoice(self, action: str) -> InvoicePresentation | None:
+        """Enforce the same invoice revision, grant and hold for direct command calls."""
+        ledger = self._ledger
+        if not self._ready_to_write() or ledger is None:
+            return None
+        held = payment_held(ledger, self._reviewed_payment_version)
+        if self._model.presentation is ledger.invoice and action in invoice_actions(
+            ledger, held=held
+        ):
+            return ledger.invoice
+        return None
 
     def _confirm(self, title: str, text: str, invoice: InvoicePresentation) -> bool:
         """Guard against changes made while Tk's modal dialog processes events."""
@@ -497,3 +477,24 @@ class CashierPanel:
             self.refresh(None)
         else:
             self._host.select(type(value)(invoice_id=invoice_id))
+
+    def open_visit(self, consultation: UUID | None, services: tuple[UUID, ...]) -> None:
+        """Resolve a finalized visit for this workstation before allowing a draft."""
+        value = self._selection
+        if not self._current() or value is None or self._pending or self._confirming:
+            return
+        empty = type(value)()
+        self._host.select(empty)
+        if self._selection != empty or not self._current():
+            return
+        self._work.stop()
+        self._denied = False
+        if consultation is None or not valid_draft_references((consultation,), services):
+            self.notice("Enter a finalized consultation reference and distinct service UUIDs.")
+        elif self._references is None:
+            self.notice(_RELOAD)
+        else:
+            self._submit(
+                partial(read_visit, self._references, empty, consultation, services),
+                self._host.select,
+            )
