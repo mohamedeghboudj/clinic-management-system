@@ -8,6 +8,7 @@ detect-secrets
 mypy
 pip-audit
 pip-tools
+pyinstaller; sys_platform == 'win32'
 pre-commit
 pylint
 pytest
