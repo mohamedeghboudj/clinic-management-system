@@ -12,6 +12,8 @@ from uuid import UUID
 
 import pytest
 
+from clinic_management.desktop.contracts import ActiveSession
+from clinic_management.desktop.contracts import Selection as SharedSelection
 from clinic_management.desktop.panels._clinical_helpers import SelectionLike
 from clinic_management.desktop.panels._clinical_verification import require_verified_visit
 from clinic_management.desktop.panels.clinical import ClinicalPanel, mount
@@ -43,7 +45,7 @@ from tests.independent.m4.test_s3_by_m5 import (
 )
 
 if TYPE_CHECKING:
-    from clinic_management.desktop.contracts import (  # type: ignore[import-not-found, unused-ignore]
+    from clinic_management.desktop.contracts import (
         PanelFactory,
     )
 
@@ -270,22 +272,13 @@ def _verify_delayed_and_signout[SelT: SelectionLike](
 
 def test_shared_factory_lifecycle_when_shell_contracts_present(api: Api, tk_root: tk.Tk) -> None:
     """Exercise ``PanelFactory = mount`` with real #73/#75 host contracts when available."""
-    if find_spec("clinic_management.desktop.contracts") is None or (
-        find_spec("clinic_management.desktop.context") is None
-    ):
-        pytest.skip("Requires #73 contracts.py and #75 context.py on combined/merged tree")
+    if find_spec("clinic_management.desktop.context") is None:
+        pytest.skip("The shell lifecycle requires the #75 desktop context")
 
     from clinic_management.desktop.context import (  # type: ignore[import-not-found, unused-ignore]
         NavigationGuard,
         ScopedJobs,
         SessionHost,
-    )
-
-    from clinic_management.desktop.contracts import (  # type: ignore[import-not-found, unused-ignore]
-        ActiveSession,
-    )
-    from clinic_management.desktop.contracts import (  # type: ignore[import-not-found, unused-ignore]
-        Selection as SharedSelection,
     )
 
     clinical_factory: PanelFactory = mount
