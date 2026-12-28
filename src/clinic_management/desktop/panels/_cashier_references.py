@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from importlib.util import find_spec
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -11,26 +10,11 @@ from clinic_management.desktop.presenters.billing import InvoicePresentation
 from clinic_management.domain.shared.errors import DependencyUnavailableError
 
 if TYPE_CHECKING:
-    from clinic_management.desktop.clients.visit import VisitClient
     from clinic_management.desktop.views.billing import BillingView
 
-_REFERENCES_AVAILABLE = find_spec("clinic_management.desktop.clients.references") is not None
-if TYPE_CHECKING or _REFERENCES_AVAILABLE:
-    from clinic_management.desktop.clients.references import (  # type: ignore[import-not-found, unused-ignore]
-        PaymentPage,
-        ReferenceClient,
-    )
-    from clinic_management.desktop.clients.references import (
-        PaymentReference as PaymentReference,
-    )
-
-if TYPE_CHECKING:
-    from clinic_management.desktop.contracts import Selection  # type: ignore[import-not-found, unused-ignore]
-
-
-def bind_references(client: VisitClient) -> ReferenceClient | None:
-    """Use #74 when installed and leave cashier actions unavailable before integration."""
-    return ReferenceClient(client) if _REFERENCES_AVAILABLE else None
+from clinic_management.desktop.clients.references import PaymentPage, ReferenceClient
+from clinic_management.desktop.clients.references import PaymentReference as PaymentReference
+from clinic_management.desktop.contracts import Selection
 
 
 async def read_visit(
@@ -88,20 +72,19 @@ async def _collect(
 
 
 async def read_invoice(
-    view: BillingView, references: ReferenceClient | None, invoice_id: UUID, locale: str
+    view: BillingView, references: ReferenceClient, invoice_id: UUID, locale: str
 ) -> CashierInvoice:
     """Refetch the invoice and restart pagination once when a concurrent update intervenes."""
-    if references is not None:
-        for _ in range(2):
-            try:
-                invoice = await view.read(invoice_id, locale=locale)
-            except DependencyUnavailableError as error:
-                if error.message_key != "invoice.projections.changed":
-                    raise
-                continue
-            result = await _collect(references, invoice, invoice_id)
-            if result is not None:
-                return result
+    for _ in range(2):
+        try:
+            invoice = await view.read(invoice_id, locale=locale)
+        except DependencyUnavailableError as error:
+            if error.message_key != "invoice.projections.changed":
+                raise
+            continue
+        result = await _collect(references, invoice, invoice_id)
+        if result is not None:
+            return result
     raise DependencyUnavailableError(
         code="DEPENDENCY_UNAVAILABLE", message_key="invoice.ledger.unavailable"
     )

@@ -27,7 +27,7 @@ from clinic_management.domain.shared.errors import (
 )
 
 if TYPE_CHECKING:
-    from clinic_management.desktop.contracts import Jobs  # type: ignore[import-not-found, unused-ignore]
+    from clinic_management.desktop.contracts import Jobs
 
 
 class Failure(StrEnum):

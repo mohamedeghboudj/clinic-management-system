@@ -43,7 +43,7 @@ from tests.unit.application.test_billing_workflow import principal
 from tests.unit.desktop.cashier_references import ReferenceResponses, workstation_policy
 
 if TYPE_CHECKING:
-    from clinic_management.desktop.contracts import (  # type: ignore[import-not-found, unused-ignore]
+    from clinic_management.desktop.contracts import (
         Jobs as DesktopJobs,
     )
 
@@ -52,7 +52,7 @@ DUE = "2027-01-20"
 
 
 if TYPE_CHECKING or find_spec("clinic_management.desktop.contracts") is not None:
-    from clinic_management.desktop.contracts import (  # type: ignore[import-not-found, unused-ignore]
+    from clinic_management.desktop.contracts import (
         ActiveSession,
     )
     from clinic_management.desktop.contracts import (
