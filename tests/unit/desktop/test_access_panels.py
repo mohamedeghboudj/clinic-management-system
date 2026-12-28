@@ -15,6 +15,7 @@ from aiohttp import ClientSession
 from clinic_management.application.contracts.paging import Page, PageRequest
 from clinic_management.application.contracts.visit import ChangeHint, CommandReceipt
 from clinic_management.desktop.clients.patients import PatientApiClient
+from clinic_management.desktop.contracts import Selection as StubSelection
 from clinic_management.desktop.panels.auth import StaffLoginPanel, mount_login, safe_auth_message
 from clinic_management.desktop.panels.patients import PatientPanel, mount
 from clinic_management.desktop.presenters.auth import AuthPresenter
@@ -39,7 +40,6 @@ from tests.unit.desktop.access_panel_support import (
     FakeWidget,
     StubHost,
     StubLoginPort,
-    StubSelection,
     active_epoch,
     headless_tk_patch,
     make_auth_presenter,
@@ -68,7 +68,7 @@ def test_auth_sign_in_failures_and_wrong_clinic() -> None:
         panel.password_var.set("pw-secret")
         panel.submit()
         assert panel.password_var.get() == ""
-        port.jobs.run_all()
+        port.queue.run_all()
         assert active_epoch(port) == 1
         assert port.active is not None
         assert port.active.principal.roles == frozenset({Role.SECRETARY})
@@ -82,7 +82,7 @@ def test_auth_sign_in_failures_and_wrong_clinic() -> None:
             auth_client.sign_in.side_effect = err
             panel.password_var.set("pw-secret")
             panel.submit()
-            port.jobs.run_all()
+            port.queue.run_all()
             assert active_epoch(port) is None
             assert "pw-secret" not in panel.status_var.get()
 
@@ -91,7 +91,7 @@ def test_auth_sign_in_failures_and_wrong_clinic() -> None:
         panel.clinic_var.set(str(CLINIC_A_ID))
         panel.password_var.set("pw-secret")
         panel.submit()
-        port.jobs.run_all()
+        port.queue.run_all()
         assert active_epoch(port) is None
         assert "denied" in panel.status_var.get().lower()
 
@@ -117,39 +117,39 @@ def test_auth_refresh_and_duplicate_clicks() -> None:
         panel.password_var.set("pw-1")
         panel.submit()
         assert panel.password_var.get() == ""
-        assert len(port.jobs.work) == 0
+        assert len(port.queue.work) == 0
 
         panel.email_var.set("staff@clinic.invalid")
         panel.password_var.set("pw-1")
         panel.submit()
         assert panel.password_var.get() == ""
         panel.submit()
-        assert len(port.jobs.work) == 1
+        assert len(port.queue.work) == 1
 
-        port.jobs.run_all()
+        port.queue.run_all()
         assert active_epoch(port) == 1
 
         panel.recover_session()
-        port.jobs.run_all()
+        port.queue.run_all()
         assert active_epoch(port) == 2
 
         auth_client.refresh.side_effect = AuthenticationError(
             code="UNAUTHENTICATED", message_key="auth.session.expired"
         )
         panel.recover_session()
-        port.jobs.run_all()
+        port.queue.run_all()
         assert active_epoch(port) is None
         assert "expired" in panel.status_var.get().lower()
 
         auth_client.refresh.side_effect = None
         panel.password_var.set("pw-1")
         panel.submit()
-        port.jobs.run_all()
+        port.queue.run_all()
         assert active_epoch(port) == 3
 
         auth_client.refresh.side_effect = RuntimeError("worker-boom")
         panel.recover_session()
-        port.jobs.run_all()
+        port.queue.run_all()
         assert active_epoch(port) is None
 
 
@@ -170,9 +170,9 @@ def test_auth_logout_race_remote_failure_and_delayed_callback() -> None:
         panel.email_var.set("staff@clinic.invalid")
         panel.password_var.set("pw-1")
         panel.submit()
-        assert len(port.jobs.work) == 1
+        assert len(port.queue.work) == 1
         panel.sign_out()
-        port.jobs.run_all()
+        port.queue.run_all()
         assert active_epoch(port) is None
         assert panel.password_var.get() == ""
 
@@ -181,18 +181,18 @@ def test_auth_logout_race_remote_failure_and_delayed_callback() -> None:
         )
         panel.password_var.set("pw-1")
         panel.submit()
-        port.jobs.run_all()
+        port.queue.run_all()
         assert active_epoch(port) == 1
         panel.sign_out()
         assert active_epoch(port) is None
-        port.jobs.run_all()
+        port.queue.run_all()
         assert active_epoch(port) is None
         assert "pw-1" not in panel.status_var.get()
 
         auth_client.sign_in.side_effect = RuntimeError("unexpected")
         panel.password_var.set("pw-1")
         panel.submit()
-        port.jobs.run_all()
+        port.queue.run_all()
         assert active_epoch(port) is None
         panel.close()
         panel.close()
@@ -216,7 +216,7 @@ def test_auth_mount_login_rejects_missing_panel_activation_before_verification()
         login.email_var.set("staff@clinic.invalid")
         login.password_var.set("pw-secret")
         login.submit()
-        assert len(port.jobs.work) == 0
+        assert len(port.queue.work) == 0
         assert "configuration" in login.status_var.get().lower()
 
         login.clinic_var.set("not-a-uuid")
@@ -251,7 +251,7 @@ def test_patient_search_pagination_cursor_reset_and_stale_query() -> None:
         client.search = AsyncMock(return_value=Page(items=(), next_cursor=None))
         panel = PatientPanel(parent, host, client=client)
         panel.search("Nobody")
-        host.jobs.run_all()
+        host.queue.run_all()
         results_box = cast("FakeListbox", panel.widgets.results_list)
         assert results_box.items == []
         assert "No patients" in panel.widgets.status_var.get()
@@ -264,12 +264,12 @@ def test_patient_search_pagination_cursor_reset_and_stale_query() -> None:
             ]
         )
         panel.search("Ali")
-        host.jobs.run_all()
+        host.queue.run_all()
         assert results_box.items == ["PAT-001 · Amine Ali · +213555010101"]
         assert cast("FakeWidget", panel.widgets.next_button).kwargs["state"] == "normal"
 
         panel.search(next_page=True)
-        host.jobs.run_all()
+        host.queue.run_all()
         assert client.search.call_args_list[1].kwargs["page"] == PageRequest(
             limit=25, cursor="cur-2"
         )
@@ -277,7 +277,7 @@ def test_patient_search_pagination_cursor_reset_and_stale_query() -> None:
 
         panel.widgets.query_var.set("Sara")
         panel.search(next_page=True)
-        host.jobs.run_all()
+        host.queue.run_all()
         assert client.search.call_args_list[2].kwargs["page"] == PageRequest(limit=25, cursor=None)
 
         async def _query_lookup(query: str, *, page: PageRequest) -> Page[object]:
@@ -288,12 +288,12 @@ def test_patient_search_pagination_cursor_reset_and_stale_query() -> None:
         client.search = AsyncMock(side_effect=_query_lookup)
         panel.search("FirstQuery")
         panel.search("SecondQuery")
-        assert len(host.jobs.work) == 2
-        host.jobs.complete(1)
-        host.jobs.drain()
+        assert len(host.queue.work) == 2
+        host.queue.complete(1)
+        host.queue.drain()
         assert results_box.items == ["PAT-002 · Sara Bensaid"]
-        host.jobs.complete(0)
-        host.jobs.drain()
+        host.queue.complete(0)
+        host.queue.drain()
         assert results_box.items == ["PAT-002 · Sara Bensaid"]
 
 
@@ -320,7 +320,7 @@ def test_patient_validation_duplicates_and_cancel() -> None:
             panel.widgets.email_var.set(bad_email)
             panel.widgets.birth_var.set(bad_birth)
             panel.register()
-            assert len(host.jobs.work) == 0
+            assert len(host.queue.work) == 0
             assert panel.widgets.given_var.get() == "Yasmine"
 
         panel.widgets.phone_var.set("+213555010101")
@@ -328,8 +328,8 @@ def test_patient_validation_duplicates_and_cancel() -> None:
         panel.widgets.birth_var.set("1995-01-01")
         panel.register()
         panel.register()
-        assert len(host.jobs.work) == 1
-        host.jobs.run_all()
+        assert len(host.queue.work) == 1
+        host.queue.run_all()
         dup_box = cast("FakeListbox", panel.widgets.duplicate_list)
         assert len(dup_box.items) == 1
 
@@ -338,7 +338,7 @@ def test_patient_validation_duplicates_and_cancel() -> None:
         assert panel.widgets.birth_var.get() == "1995-01-01"
 
         panel.register()
-        host.jobs.run_all()
+        host.queue.run_all()
         dup_box.selection_set(0)
         panel.select_duplicate_candidate()
         assert host.current() == StubSelection(patient_id=existing.patient_id)
@@ -369,19 +369,19 @@ def test_patient_confirm_new_and_idempotent_retry() -> None:
         panel.widgets.email_var.set("yasmine@synthetic.test")
         panel.widgets.birth_var.set("1995-01-01")
         panel.register()
-        host.jobs.run_all()
+        host.queue.run_all()
 
         client.register.side_effect = DependencyUnavailableError(
             code="DEPENDENCY_UNAVAILABLE", message_key="api.disconnected"
         )
         panel.confirm_duplicate_register()
-        host.jobs.run_all()
+        host.queue.run_all()
         first_key = client.register.call_args_list[0].kwargs["key"]
         assert panel.widgets.given_var.get() == "Yasmine"
 
         client.register.side_effect = None
         panel.confirm_duplicate_register()
-        host.jobs.run_all()
+        host.queue.run_all()
         second_key = client.register.call_args_list[1].kwargs["key"]
         assert second_key == first_key
         assert panel.widgets.given_var.get() == ""
@@ -408,7 +408,7 @@ def test_patient_access_denial_epoch_close_refresh_and_thread_safety() -> None:
 
         panel.render = guarded_render  # type: ignore[method-assign]
         panel.search("Karim")
-        host.jobs.run_all()
+        host.queue.run_all()
         assert seen_threads and all(tid == main_thread_id for tid in seen_threads)
         results_box = cast("FakeListbox", panel.widgets.results_list)
         assert len(results_box.items) == 1
@@ -425,7 +425,7 @@ def test_patient_access_denial_epoch_close_refresh_and_thread_safety() -> None:
             )
         )
         panel.search("Karim")
-        host.jobs.run_all()
+        host.queue.run_all()
         assert results_box.items == []
         panel.select_patient_from_results()
         panel.select_duplicate_candidate()
@@ -439,7 +439,7 @@ def test_patient_access_denial_epoch_close_refresh_and_thread_safety() -> None:
                 entity_version=1,
             )
         )
-        assert len(host.jobs.work) == 0
+        assert len(host.queue.work) == 0
         panel.refresh(
             ChangeHint(
                 event_id=uuid4(),
@@ -448,16 +448,16 @@ def test_patient_access_denial_epoch_close_refresh_and_thread_safety() -> None:
                 entity_version=0,
             )
         )
-        assert len(host.jobs.work) == 1
+        assert len(host.queue.work) == 1
         host.session = replace(host.session, epoch=2)
-        host.jobs.run_all()
+        host.queue.run_all()
         assert results_box.items == []
 
         host.session = make_stub_session(epoch=2)
         panel.search("Karim")
-        assert len(host.jobs.work) == 1
+        assert len(host.queue.work) == 1
         panel.close()
         panel.close()
-        host.jobs.run_all()
-        assert host.jobs.cancelled_count >= 1
+        host.queue.run_all()
+        assert host.queue.cancelled_count >= 1
         assert results_box.items == []

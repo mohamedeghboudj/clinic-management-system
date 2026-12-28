@@ -25,6 +25,7 @@ from clinic_management.application.contracts.visit import CommandReceipt
 from clinic_management.application.gateway import ConnectedGateway
 from clinic_management.application.people import PatientService
 from clinic_management.desktop.clients.patients import PatientApiClient
+from clinic_management.desktop.contracts import Selection as StubSelection
 from clinic_management.desktop.panels._patients_helpers import (
     safe_patient_message,
     validate_patient_input,
@@ -57,7 +58,6 @@ from tests.unit.desktop.access_panel_support import (
     FakeListbox,
     StubHost,
     StubLoginPort,
-    StubSelection,
     headless_tk_patch,
     make_patient_summary,
     make_stub_session,
@@ -197,8 +197,8 @@ def test_two_sessions_remain_isolated_and_401_expires_panel() -> None:
 
         panel_a.search("Alpha")
         panel_b.search("Beta")
-        host_a.jobs.run_all()
-        host_b.jobs.run_all()
+        host_a.queue.run_all()
+        host_b.queue.run_all()
 
         box_a = cast("FakeListbox", panel_a.widgets.results_list)
         box_b = cast("FakeListbox", panel_b.widgets.results_list)
@@ -216,7 +216,7 @@ def test_two_sessions_remain_isolated_and_401_expires_panel() -> None:
             )
         )
         panel_a.search("Alpha")
-        host_a.jobs.run_all()
+        host_a.queue.run_all()
         assert host_a.expired
         assert box_a.items == []
         assert len(box_b.items) == 1
@@ -250,7 +250,7 @@ def test_panel_edge_branches_stale_callbacks_and_closed_guards() -> None:
         login.password_var.set("pw")
         login.submit()
         login.close()
-        port.jobs.run_all()
+        port.queue.run_all()
         assert port.active is None
 
         host = StubHost()
@@ -261,21 +261,21 @@ def test_panel_edge_branches_stale_callbacks_and_closed_guards() -> None:
         )
         panel = PatientPanel(parent, host, client=client)
         panel.search("Empty", next_page=True)
-        host.jobs.run_all()
+        host.queue.run_all()
         panel.widgets.given_var.set("Nadia")
         panel.widgets.family_var.set("Mansouri")
         panel.register()
-        host.jobs.run_all()
+        host.queue.run_all()
         assert "rejected" in panel.widgets.status_var.get().lower()
 
         client.register = AsyncMock(side_effect=RuntimeError("worker-err"))
         panel.register()
-        host.jobs.run_all()
+        host.queue.run_all()
         assert "retry" in panel.widgets.status_var.get().lower()
 
         panel.register()
         panel.close()
-        host.jobs.run_all()
+        host.queue.run_all()
         panel.show(StubSelection())
         panel.search("AfterClose")
         panel.select_patient_from_results()

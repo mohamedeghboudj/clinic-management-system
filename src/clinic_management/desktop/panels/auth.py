@@ -18,7 +18,7 @@ from clinic_management.domain.shared._invariants import require_uuid
 from clinic_management.domain.shared.errors import ClinicError
 
 if TYPE_CHECKING:
-    from clinic_management.desktop.contracts import (  # type: ignore[import-not-found, unused-ignore]
+    from clinic_management.desktop.contracts import (
         LoginPanel,
         LoginPort,
     )

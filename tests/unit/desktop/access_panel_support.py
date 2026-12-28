@@ -18,6 +18,8 @@ from clinic_management.application.contracts.people import PatientSummary
 from clinic_management.config.desktop import DesktopSettings
 from clinic_management.desktop.clients.auth import DesktopAuthTokens
 from clinic_management.desktop.clients.visit import VisitClient
+from clinic_management.desktop.contracts import ActiveSession, Jobs
+from clinic_management.desktop.contracts import Selection as StubSelection
 from clinic_management.desktop.presenters.auth import AuthPresenter
 from clinic_management.domain.access.enums import Role
 from clinic_management.domain.access.principal import Principal
@@ -28,26 +30,6 @@ from tests.support.m2_fixtures import (
     SECRETARY_MEMBERSHIP_ID,
     SECRETARY_STAFF_ID,
 )
-
-
-@dataclass(frozen=True, slots=True)
-class StubSelection:
-    """Test-local mirror of M1's frozen Selection dataclass."""
-
-    patient_id: UUID | None = None
-    appointment_id: UUID | None = None
-    consultation_id: UUID | None = None
-    service_ids: tuple[UUID, ...] = ()
-    invoice_id: UUID | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class StubActiveSession:
-    """Test-local mirror of M1's ActiveSession dataclass."""
-
-    principal: Principal
-    client: VisitClient
-    epoch: int
 
 
 @dataclass
@@ -128,7 +110,7 @@ def make_stub_session(
     clinic_id: UUID = CLINIC_A_ID,
     role: Role = Role.SECRETARY,
     account_id: UUID = SECRETARY_ACCOUNT_ID,
-) -> StubActiveSession:
+) -> ActiveSession:
     """Create a synthetic staff session bound to an inspectable VisitClient."""
     principal = Principal(
         account_id=account_id,
@@ -149,7 +131,7 @@ def make_stub_session(
         lambda: "synthetic-token",
         clinic_id,
     )
-    return StubActiveSession(principal, client, epoch)
+    return ActiveSession(principal, client, epoch)
 
 
 class StubLoginPort:
@@ -157,8 +139,9 @@ class StubLoginPort:
 
     def __init__(self) -> None:
         """Start signed out at epoch 0."""
-        self.jobs = StubJobs()
-        self.active: StubActiveSession | None = None
+        self.queue = StubJobs()
+        self.jobs: Jobs = self.queue
+        self.active: ActiveSession | None = None
         self.epoch = 0
         self.clear_calls = 0
 
@@ -168,7 +151,7 @@ class StubLoginPort:
         if principal.clinic_id != client.clinic_id or principal.staff_id is None:
             raise ValueError("Invalid clinic or staff context")
         self.epoch += 1
-        self.active = StubActiveSession(principal, client, self.epoch)
+        self.active = ActiveSession(principal, client, self.epoch)
 
     def clear(self) -> None:
         """Discard the active session immediately."""
@@ -179,10 +162,11 @@ class StubLoginPort:
 class StubHost:
     """Fake Host recording selection changes and expiration without a display."""
 
-    def __init__(self, session: StubActiveSession | None = None) -> None:
+    def __init__(self, session: ActiveSession | None = None) -> None:
         """Initialize with a synthetic staff session and empty Selection."""
         self.session = session or make_stub_session()
-        self.jobs = StubJobs()
+        self.queue = StubJobs()
+        self.jobs: Jobs = self.queue
         self.value = StubSelection()
         self.expired = False
         self.selected_history: list[StubSelection] = []

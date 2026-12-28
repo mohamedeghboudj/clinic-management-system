@@ -31,7 +31,7 @@ from clinic_management.desktop.presenters.patients import (
 from clinic_management.domain.shared.errors import ValidationError
 
 if TYPE_CHECKING:
-    from clinic_management.desktop.contracts import (  # type: ignore[import-not-found, unused-ignore]
+    from clinic_management.desktop.contracts import (
         Host,
         Panel,
         Selection,
