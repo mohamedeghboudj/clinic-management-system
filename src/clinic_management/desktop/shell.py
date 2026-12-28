@@ -24,6 +24,7 @@ from clinic_management.domain.access.enums import Role
 from clinic_management.domain.access.principal import Principal
 
 PUBLIC = (
+    "CLINIC_ID",
     "API_BASE_URL",
     "REQUEST_TIMEOUT_SECONDS",
     "LOCALE",

@@ -15,6 +15,12 @@ def test_only_public_configuration(tmp_path: Path) -> None:
     path = Path(".env.example")
     settings = desktop.public_settings(path, {"DATABASE_URL": "private"})
     assert set(settings) == set(PUBLIC)
+    assert settings["CLINIC_ID"] == ""
+    clinic = "00000000-0000-0000-0000-000000000ABC"
+    assert desktop.public_settings(path, {"CLINIC_ID": clinic})["CLINIC_ID"] == clinic.lower()
+    for invalid in ("invalid", "0" * 32):
+        with pytest.raises(ValueError):
+            desktop.public_settings(path, {"CLINIC_ID": invalid})
     assert desktop.public_settings(tmp_path / "missing", settings) == settings
     for value in ("http://example.com", "https://user@invalid", "https://example.com?x=1"):
         with pytest.raises(ValueError):

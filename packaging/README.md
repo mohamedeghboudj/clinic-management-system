@@ -23,3 +23,7 @@ Keep the build folder and archive outside Git. The script replaces the previous 
 ## Integration
 
 The entry point accepts mount_login for auth and mount for each feature. The shell passes only public desktop settings. The server remains responsible for every access decision. Patient labels currently use a shortened reference because Selection carries no display name. Confirm identity using the authorized patient panel. A panel that owns unsaved input can implement can_leave(target: Selection) returning bool on Tk. Rejecting a change keeps the original selection. Sign-out and expiry always clear private state. Never write during show or refresh.
+
+### Optional clinic selection
+
+Set the public `CLINIC_ID` environment variable to the clinic UUID to prefill the sign-in form. Leave it unset for manual entry. This value never grants access. The service validates staff membership on each session.

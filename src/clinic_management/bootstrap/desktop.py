@@ -9,6 +9,7 @@ from pathlib import Path
 from tkinter import messagebox
 from typing import cast
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from clinic_management.config.desktop import load_desktop_settings
 from clinic_management.config.preferences import (
@@ -24,7 +25,7 @@ from clinic_management.domain.shared.errors import ConfigurationError
 
 
 def public_settings(path: Path, env: Mapping[str, str]) -> dict[str, str]:
-    """Load the six desktop settings only. Reject insecure or credential-bearing URLs."""
+    """Load only public desktop settings. Reject insecure or credential-bearing URLs."""
     defaults = {}
     if path.is_file():
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -32,6 +33,11 @@ def public_settings(path: Path, env: Mapping[str, str]) -> dict[str, str]:
             if key in PUBLIC:
                 defaults[key] = value.strip()
     values = {key: env.get(key, defaults.get(key, "")) for key in PUBLIC}
+    if clinic := values["CLINIC_ID"].strip():
+        clinic_id = UUID(clinic)
+        if not clinic_id.int:
+            raise ValueError("Invalid default clinic")
+        values["CLINIC_ID"] = str(clinic_id)
     load_desktop_settings(values)
     issuer = urlsplit(values["SUPABASE_URL"])
     if (
