@@ -13,6 +13,7 @@ from uuid import UUID
 
 from clinic_management.application.contracts.visit import ChangeHint, CommandReceipt
 from clinic_management.desktop.clients.billing import BillingClient
+from clinic_management.desktop.clients.references import ReferenceClient
 from clinic_management.desktop.panels._cashier_command import (
     CashierCommand,
     CashierWork,
@@ -32,7 +33,6 @@ from clinic_management.desktop.panels._cashier_form import (
 )
 from clinic_management.desktop.panels._cashier_references import (
     CashierInvoice,
-    bind_references,
     read_invoice,
     read_visit,
 )
@@ -42,7 +42,7 @@ from clinic_management.domain.billing.enums import PaymentMethod
 
 if TYPE_CHECKING:
     # #65 owns this module. The published interface has no runtime role in this adapter.
-    from clinic_management.desktop.contracts import (  # type: ignore[import-not-found, unused-ignore]
+    from clinic_management.desktop.contracts import (
         Host,
         Panel,
         Selection,
@@ -68,7 +68,7 @@ class CashierPanel:
         session = host.session
         self._scope = (session.epoch, session.principal)
         self._client = BillingClient(session.client)
-        self._references = bind_references(session.client)
+        self._references = ReferenceClient(session.client)
         self._locale: str = session.client.settings.locale
         self._view = BillingView(self._client, BillingPresenter())
         self._selection: Selection | None = None
@@ -133,7 +133,7 @@ class CashierPanel:
         value = self._selection if value is None else value
         if value is None or value != self._selection or value.invoice_id is not None:
             return
-        if not self._ready_to_write() or self._references is None:
+        if not self._ready_to_write():
             return
         patient, consultation = value.patient_id, value.consultation_id
         services = value.service_ids
@@ -491,8 +491,6 @@ class CashierPanel:
         self._denied = False
         if consultation is None or not valid_draft_references((consultation,), services):
             self.notice("Enter a finalized consultation reference and distinct service UUIDs.")
-        elif self._references is None:
-            self.notice(_RELOAD)
         else:
             self._submit(
                 partial(read_visit, self._references, empty, consultation, services),
