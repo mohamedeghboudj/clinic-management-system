@@ -1,96 +1,26 @@
-"""Structural host protocols, timezone parsing and formatting helpers for SchedulePanel."""
+"""Clinic-local time validation and presentation helpers for the scheduling desktop."""
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
-from datetime import UTC, date, datetime, time
-from typing import TYPE_CHECKING, Protocol
+from collections.abc import Callable
+from datetime import UTC, date, datetime, time, tzinfo
+from tkinter import Misc
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from clinic_management.application.contracts.scheduling import AppointmentSummary
-from clinic_management.domain.access.principal import Principal
+from clinic_management.desktop.contracts import Selection
 from clinic_management.domain.shared.errors import ValidationError
 from clinic_management.domain.shared.time_slot import TimeSlot
-
-if TYPE_CHECKING:
-    from clinic_management.desktop.clients.visit import VisitClient
-
-
-class JobsLike(Protocol):
-    """Structural subset of ``desktop.contracts.Jobs``."""
-
-    def post(self, callback: Callable[[], None]) -> None:
-        """Queue a main-thread action."""
-        ...
-
-    def submit[T](
-        self,
-        work: Callable[[], Awaitable[T]],
-        done: Callable[[T], None],
-        failed: Callable[[str], None],
-    ) -> Callable[[], None]:
-        """Run async work off the UI thread and return a cancel callback."""
-        ...
-
-
-class ActiveSessionLike(Protocol):
-    """Structural subset of ``desktop.contracts.ActiveSession``."""
-
-    principal: Principal
-    client: VisitClient
-    epoch: int
-
-
-class SelectionLike(Protocol):
-    """Structural subset of ``desktop.contracts.Selection``."""
-
-    patient_id: UUID | None
-    appointment_id: UUID | None
-    consultation_id: UUID | None
-    service_ids: tuple[UUID, ...]
-    invoice_id: UUID | None
-
-
-@dataclass(frozen=True, slots=True)
-class SelectionUpdate:
-    """Fallback selection payload matching ``desktop.contracts.Selection``."""
-
-    patient_id: UUID | None = None
-    appointment_id: UUID | None = None
-    consultation_id: UUID | None = None
-    service_ids: tuple[UUID, ...] = ()
-    invoice_id: UUID | None = None
-
-
-class HostLike(Protocol):
-    """Structural subset of ``desktop.contracts.Host``."""
-
-    jobs: JobsLike
-    session: ActiveSessionLike
-
-    def current(self) -> SelectionLike:
-        """Read the current workstation selection."""
-        ...
-
-    def select(self, value: SelectionUpdate) -> None:
-        """Publish an updated selection on the Tk thread."""
-        ...
-
-    def expire(self) -> None:
-        """Immediately hide private data and require re-authentication."""
-        ...
-
 
 type ConfirmCallback = Callable[[str, str], bool]
 
 
-def default_confirm(title: str, message: str) -> bool:
+def default_confirm(parent: Misc, title: str, message: str) -> bool:
     """Prompt the user with a modal Tk confirmation dialog."""
     from tkinter import messagebox
 
-    return bool(messagebox.askyesno(title, message))
+    return bool(messagebox.askyesno(title, message, parent=parent, default=messagebox.NO))
 
 
 def parse_clinic_slot(
@@ -123,7 +53,7 @@ def parse_clinic_slot(
     end_t = _parse_hhmm(end_hhmm, field="end")
     local_start = datetime.combine(day, start_t, tzinfo=tz)
     local_end = datetime.combine(day, end_t, tzinfo=tz)
-    if local_start.utcoffset() != local_start.astimezone(UTC).astimezone(tz).utcoffset():
+    if any(t.utcoffset() != t.replace(fold=1).utcoffset() for t in (local_start, local_end)):
         raise ValidationError(code="INVALID_VALUE", message_key="scheduling.time.ambiguous")
     return TimeSlot(start=local_start.astimezone(UTC), end=local_end.astimezone(UTC))
 
@@ -132,7 +62,7 @@ def _parse_hhmm(raw: str, *, field: str) -> time:
     """Parse a strict ``HH:MM`` 24-hour time string."""
     text = raw.strip()
     parts = text.split(":")
-    if len(parts) != 2 or not all(p.isascii() and p.isdecimal() for p in parts):
+    if len(parts) != 2 or not all(len(p) == 2 and p.isascii() and p.isdecimal() for p in parts):
         raise ValidationError(
             code="INVALID_VALUE",
             message_key="scheduling.time.invalid",
@@ -155,9 +85,10 @@ def format_appointment_row(
     timezone_name: str,
 ) -> tuple[str, str, str, str, str, str]:
     """Format an ``AppointmentSummary`` for the accessible schedule table."""
+    tz: tzinfo
     try:
         tz = ZoneInfo(timezone_name)
-    except (ZoneInfoNotFoundError, KeyError, ValueError):
+    except ZoneInfoNotFoundError, KeyError, ValueError:
         tz = UTC
     local_start = row.slot.start.astimezone(tz).strftime("%H:%M")
     local_end = row.slot.end.astimezone(tz).strftime("%H:%M")
@@ -173,9 +104,9 @@ def format_appointment_row(
     )
 
 
-def build_selection_from_row(row: AppointmentSummary) -> SelectionUpdate:
-    """Build a ``SelectionUpdate`` for a checked-in or selected appointment row."""
-    return SelectionUpdate(
+def build_selection_from_row(row: AppointmentSummary) -> Selection:
+    """Build a ``Selection`` for a checked-in or selected appointment row."""
+    return Selection(
         patient_id=row.patient_id,
         appointment_id=row.appointment_id,
     )
@@ -193,22 +124,3 @@ def friendly_error_text(code: str | None, message_key: str | None) -> str:
         return "Access denied for this scheduling action."
     key_part = f" ({message_key})" if message_key else ""
     return f"Error [{code}]{key_part}"
-
-
-def matches_active_filter(
-    *,
-    state_doctor_id: UUID | None,
-    state_day: date | None,
-    active_doctor_id: UUID | None,
-    active_day: date,
-) -> bool:
-    """Return whether a presenter state snapshot matches the panel's active filter."""
-    if state_day is not None and state_day != active_day:
-        return False
-    if (
-        state_doctor_id is not None
-        and active_doctor_id is not None
-        and state_doctor_id != active_doctor_id
-    ):
-        return False
-    return True

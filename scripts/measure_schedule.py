@@ -94,7 +94,7 @@ async def measure_day_summary(
     try:
         await client.schedule(doctor_id=doctor_id, day=day, page=page)
         cold_ms = (perf_counter() - t0) * 1000.0
-    except (ClinicError, OSError, TimeoutError):
+    except ClinicError, OSError, TimeoutError:
         failures += 1
 
     warm: list[float] = []
@@ -103,6 +103,6 @@ async def measure_day_summary(
         try:
             await client.schedule(doctor_id=doctor_id, day=day, page=page)
             warm.append((perf_counter() - t_start) * 1000.0)
-        except (ClinicError, OSError, TimeoutError):
+        except ClinicError, OSError, TimeoutError:
             failures += 1
     return cold_ms, tuple(warm), failures

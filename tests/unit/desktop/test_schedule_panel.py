@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import tkinter as tk
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
@@ -15,8 +16,8 @@ import pytest
 from clinic_management.api.scheduling_routes import SchedulingHTTP
 from clinic_management.application.contracts.visit import ChangeHint
 from clinic_management.desktop.clients.scheduling import SchedulingClient
+from clinic_management.desktop.contracts import Selection as SelectionUpdate
 from clinic_management.desktop.panels._scheduling_helpers import (
-    SelectionUpdate,
     parse_clinic_slot,
 )
 from clinic_management.desktop.panels.scheduling import SchedulePanel, mount
@@ -176,9 +177,11 @@ class _LoopbackVisitTransport:
 
 
 def _create_panel(
-    *, confirm_result: bool = True
+    *, confirm_result: bool = True, role: Role = Role.SECRETARY
 ) -> tuple[tk.Tk, SchedulePanel, _StubHost, _StubJobs, UUID, UUID, UUID]:
     """Mount a real Tk ``SchedulePanel`` against an in-memory ``BookingService``."""
+    # Finalize orphaned Tk variables on the UI thread before the next async worker.
+    gc.collect()
     _store, service, _pub, principal, _cid, pid, did, rid = _seed_environment()
     http = SchedulingHTTP(workflow=service)
     transport = _LoopbackVisitTransport(http, principal)
@@ -189,7 +192,13 @@ def _create_panel(
         epoch=1,
     )
     host = _StubHost(jobs=jobs, session=session)
-    root = tk.Tk()
+    host.session.principal = replace(principal, roles=frozenset({role}))
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        if "display" in str(exc):
+            pytest.skip("A display is required for Tk")
+        raise
     root.withdraw()
     panel = SchedulePanel(
         root,
@@ -252,7 +261,7 @@ class TestSchedulePanel:
             # Complete checked-in row
             panel.complete_selected(panel._state.appointments[0])
             jobs.drain()
-            assert panel._state.appointments[0].status is AppointmentStatus.COMPLETED
+            assert panel._state.appointments[0].status.value == "COMPLETED"
 
             # Reschedule & cancel second row
             row2 = panel._state.appointments[1]

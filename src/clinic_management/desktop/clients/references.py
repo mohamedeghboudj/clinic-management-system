@@ -96,6 +96,21 @@ class ReferenceClient:
         """Bind the current host's authenticated client."""
         self.transport = transport
 
+    async def checked_in_visit(self, patient_id: UUID, appointment_id: UUID) -> UUID | None:
+        """Resolve an assigned, checked-in appointment before handing it to clinical care."""
+        data = await self.transport.request("GET", f"/appointments/{appointment_id}/context")
+        try:
+            if (
+                _uuid(data["appointment_id"]) != appointment_id
+                or _uuid(data["patient_id"]) != patient_id
+                or data["status"] != AppointmentStatus.CHECKED_IN.value
+            ):
+                raise _invalid()
+            value = data["consultation_id"]
+            return None if value is None else _uuid(value)
+        except (KeyError, ValueError) as error:
+            raise _invalid() from error
+
     async def require_visit(
         self, *, patient_id: UUID, appointment_id: UUID, consultation_id: UUID | None
     ) -> None:

@@ -15,7 +15,12 @@ from clinic_management.application.contracts.visit import (
     CommandReceipt,
 )
 from clinic_management.desktop.clients.scheduling import SchedulingClient
-from clinic_management.domain.shared.errors import ClinicError, ConflictError
+from clinic_management.domain.shared.errors import (
+    AuthenticationError,
+    ClinicError,
+    ConflictError,
+    PermissionDeniedError,
+)
 from clinic_management.domain.shared.time_slot import TimeSlot
 
 _RELEVANT_HINTS = frozenset(
@@ -54,6 +59,7 @@ class SchedulePresenter:
         on_state: Callable[[ScheduleViewState], None],
         dispatch_ui: Callable[[Callable[[], None]], None] | None = None,
         new_key: Callable[[], UUID] = uuid4,
+        initial_state: ScheduleViewState | None = None,
     ) -> None:
         """Initialize the presenter with client and UI-thread dispatch callbacks.
 
@@ -61,13 +67,14 @@ class SchedulePresenter:
             client: HTTPS scheduling client.
             on_state: Callback invoked on the GUI thread when state updates.
             dispatch_ui: Optional marshal callback onto the GUI thread.
+            initial_state: Immutable schedule snapshot captured on the Tk thread.
             new_key: Generator for stable idempotency command keys.
         """
         self._client = client
         self._on_state = on_state
         self._dispatch_ui = dispatch_ui if dispatch_ui is not None else (lambda fn: fn())
         self._new_key = new_key
-        self._state = ScheduleViewState()
+        self._state = initial_state or ScheduleViewState()
 
     @property
     def state(self) -> ScheduleViewState:
@@ -92,7 +99,7 @@ class SchedulePresenter:
             rooms_page = await self._client.resources(kind="room", page=page)
             doctor_id = (
                 self._state.selected_doctor_id
-                if self._state.selected_doctor_id is not None
+                if self._state.selected_doctor_id in {doc.id for doc in doctors_page.items}
                 else (doctors_page.items[0].id if doctors_page.items else None)
             )
             appointments: tuple[AppointmentSummary, ...] = ()
@@ -229,7 +236,10 @@ class SchedulePresenter:
             return self._emit_error(exc)
 
     def _emit_error(self, exc: ClinicError) -> ScheduleViewState:
-        """Publish an error state to the UI thread."""
+        """Discard private data if scope or identity is lost."""
+        if isinstance(exc, AuthenticationError | PermissionDeniedError):
+            code = "UNAUTHENTICATED" if isinstance(exc, AuthenticationError) else "ACCESS_DENIED"
+            return self._emit(ScheduleViewState(error_code=code, error_message_key=exc.message_key))
         return self._emit(
             ScheduleViewState(
                 doctors=self._state.doctors,

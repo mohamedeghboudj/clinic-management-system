@@ -155,18 +155,19 @@ def _build_table_and_footer(
 def build_schedule_layout(parent: tk.Misc, callbacks: ScheduleCallbacks) -> ScheduleWidgets:
     """Construct the accessible doctor/day scheduling layout inside ``parent``."""
     frame = ttk.Frame(parent, padding=8)
+    frame.pack(fill="both", expand=True)
     frame.columnconfigure(0, weight=1)
     frame.rowconfigure(2, weight=1)
 
-    day_var = tk.StringVar(value="")
-    doctor_var = tk.StringVar(value="")
-    room_var = tk.StringVar(value="")
-    start_var = tk.StringVar(value="09:00")
-    end_var = tk.StringVar(value="09:30")
-    reason_var = tk.StringVar(value="")
-    patient_var = tk.StringVar(value="Patient: none selected")
-    status_var = tk.StringVar(value="Ready")
-    details_var = tk.StringVar(value="Select an appointment row for details.")
+    day_var = tk.StringVar(master=frame, value="")
+    doctor_var = tk.StringVar(master=frame, value="")
+    room_var = tk.StringVar(master=frame, value="")
+    start_var = tk.StringVar(master=frame, value="09:00")
+    end_var = tk.StringVar(master=frame, value="09:30")
+    reason_var = tk.StringVar(master=frame, value="")
+    patient_var = tk.StringVar(master=frame, value="Patient: none selected")
+    status_var = tk.StringVar(master=frame, value="Ready")
+    details_var = tk.StringVar(master=frame, value="Select an appointment row for details.")
 
     doctor_combo, room_combo, refresh_btn = _build_filter_bar(
         frame, callbacks, day_var=day_var, doctor_var=doctor_var, room_var=room_var
@@ -212,19 +213,21 @@ def sync_resource_combos(
     selected_room_id: UUID | None,
 ) -> tuple[dict[str, UUID], dict[str, UUID], dict[UUID, str], UUID | None]:
     """Sync doctor/room comboboxes and return lookup maps plus active room ID."""
-    doctor_ids = {doc.label: doc.id for doc in state.doctors}
-    widgets.doctor_combo.configure(values=[doc.label for doc in state.doctors])
-    for doc in state.doctors:
-        if doc.id == selected_doctor_id:
-            widgets.doctor_var.set(doc.label)
+    widgets.doctor_var.set("")
+    widgets.room_var.set("")
+    doctor_ids = {f"{doc.label} [{i}]": doc.id for i, doc in enumerate(state.doctors, 1)}
+    widgets.doctor_combo.configure(values=list(doctor_ids))
+    for label, doctor_id in doctor_ids.items():
+        if doctor_id == selected_doctor_id:
+            widgets.doctor_var.set(label)
             break
 
     room_ids = {room.label: room.id for room in state.rooms}
     room_labels = {room.id: room.label for room in state.rooms}
     widgets.room_combo.configure(values=[room.label for room in state.rooms])
     resolved_room_id = selected_room_id
-    if resolved_room_id is None and state.rooms:
-        resolved_room_id = state.rooms[0].id
+    if resolved_room_id not in room_labels:
+        resolved_room_id = next(iter(room_labels), None)
     for room in state.rooms:
         if room.id == resolved_room_id:
             widgets.room_var.set(room.label)
@@ -289,8 +292,7 @@ class _PanelActions(Protocol):
 
 def _cb_set_day(panel: _PanelActions, target_day: date) -> None:
     """Update active date and reload if a doctor is selected."""
-    panel._day = target_day
-    panel.widgets.day_var.set(target_day.isoformat())
+    panel._selected_row = None
     if panel._selected_doctor_id is not None:
         panel.load_day(panel._selected_doctor_id, target_day)
 
@@ -314,10 +316,14 @@ def _cb_on_row(panel: _PanelActions) -> None:
     selected = panel.widgets.tree.selection()
     if not selected:
         panel._selected_row = None
+        panel.widgets.details_var.set("")
         return
     row = panel._rows_by_iid.get(selected[0])
     panel._selected_row = row
     if row is not None:
+        panel.widgets.check_in_btn.configure(
+            text="Open visit" if row.status.value == "CHECKED_IN" else "Check in"
+        )
         panel.widgets.details_var.set(
             f"Selected {str(row.appointment_id)[:8]} | {row.status.value} (v{row.version})"
         )
