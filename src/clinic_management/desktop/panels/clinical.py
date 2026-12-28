@@ -51,10 +51,7 @@ from clinic_management.desktop.presenters.clinical import ClinicalPresenter, Cli
 from clinic_management.domain.clinical.enums import ConsultationStatus
 
 if TYPE_CHECKING:
-    from clinic_management.desktop.contracts import (  # type: ignore[import-not-found, unused-ignore]
-        Host,
-        Panel,
-    )
+    from clinic_management.desktop.contracts import Host, Panel
 
 
 class ClinicalPanel[SelT: SelectionLike = SelectionLike]:
@@ -221,14 +218,18 @@ class ClinicalPanel[SelT: SelectionLike = SelectionLike]:
 
     def reload(self) -> None:
         """Reload authoritative consultation state from the server."""
-        if self.closed or self._session_expired:
-            return
-        cons = self._presenter.state.consultation
-        if cons is None:
+        state = self._presenter.state
+        cons = state.consultation
+        if self.closed or self._session_expired or cons is None or not state.patient_id:
             return
         self.widgets.set_status("[Refreshing…] Reloading consultation from server", "info")
         self._submit_read(
-            lambda: self._presenter.load_consultation(cons.consultation_id), preserve_draft=False
+            lambda: self._presenter.load_consultation(
+                cons.consultation_id,
+                expected_appointment_id=cons.appointment_id,
+                expected_patient_id=state.patient_id,
+            ),
+            preserve_draft=False,
         )
 
     def _compare_conflict(self) -> None:

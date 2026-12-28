@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import Protocol
 from uuid import UUID
 
 from clinic_management.application.contracts.clinical import ClinicalEntrySummary
@@ -14,13 +13,18 @@ from clinic_management.application.contracts.visit import (
     ChangeHint,
     CommandReceipt,
     ConsultationView,
-    EntryHistory,
-    ServiceSnapshot,
 )
 from clinic_management.desktop.clients.clinical import ClinicalApiClient
 from clinic_management.desktop.panels._clinical_verification import (
     verified_load_consultation,
     verified_start_and_reload,
+    verify_visit_step,
+)
+from clinic_management.desktop.presenters._clinical_state import (
+    ClinicalViewPort as ClinicalViewPort,
+)
+from clinic_management.desktop.presenters._clinical_state import (
+    ClinicalViewState as ClinicalViewState,
 )
 from clinic_management.domain.clinical.enums import ConsultationStatus
 from clinic_management.domain.clinical.prescription import PrescriptionItem
@@ -31,46 +35,6 @@ from clinic_management.domain.shared.errors import (
     NotFoundError,
     PermissionDeniedError,
 )
-
-
-@dataclass(frozen=True, kw_only=True)
-class ClinicalViewState:
-    """Immutable view snapshot rendered by the clinical desktop screen."""
-
-    patient_id: UUID | None = None
-    appointment_id: UUID | None = None
-    consultation: ConsultationView | None = None
-    local_note: str = ""
-    prescription_items: tuple[PrescriptionItem, ...] = ()
-    history: Page[ClinicalEntrySummary] | None = None
-    entry_history: EntryHistory | None = None
-    services: tuple[ServiceSnapshot, ...] = ()
-    selected_service_ids: tuple[UUID, ...] = ()
-    stale_conflict: bool = False
-    loading: bool = False
-    dirty: bool = False
-    last_refreshed_at: datetime | None = None
-    server_note_snapshot: str | None = None
-    status_key: str | None = None
-    error_code: str | None = None
-    last_receipt: CommandReceipt | None = None
-
-    @property
-    def note_editable(self) -> bool:
-        """Return whether the consultation note editor allows draft modifications."""
-        return (
-            self.consultation is not None
-            and self.consultation.status is ConsultationStatus.DRAFT
-            and not self.stale_conflict
-        )
-
-
-class ClinicalViewPort(Protocol):
-    """GUI view contract updated safely on the UI thread by the presenter."""
-
-    def render(self, state: ClinicalViewState) -> None:
-        """Render the complete immutable clinical view state."""
-        ...
 
 
 @dataclass
@@ -228,14 +192,8 @@ class ClinicalPresenter:
             return self.reset_context(
                 status_key="clinical.ui.context_mismatch", error_code="CONTEXT_MISMATCH"
             )
-        req_patient = (
-            expected_patient_id if expected_patient_id is not None else self.state.patient_id
-        )
-        req_appt = (
-            expected_appointment_id
-            if expected_appointment_id is not None
-            else self.state.appointment_id
-        )
+        req_patient = expected_patient_id or self.state.patient_id
+        req_appt = expected_appointment_id or self.state.appointment_id
         try:
             view, err = await verified_load_consultation(
                 self.client,
@@ -255,10 +213,27 @@ class ClinicalPresenter:
         except ClinicError as exc:
             return self._record_error(exc)
 
+    async def _verified(self, current: ConsultationView) -> bool:
+        """Recheck the selected encounter immediately before using its clinical data."""
+        patient = self.state.patient_id
+        if not patient or current.appointment_id != self.state.appointment_id:
+            self.reset_context(error_code="CONTEXT_MISMATCH")
+            return False
+        ok, error = await verify_visit_step(
+            self.client.transport,
+            patient_id=patient,
+            appointment_id=current.appointment_id,
+            consultation_id=current.consultation_id,
+            is_current=self.is_current,
+        )
+        if error and self.state.consultation is current:
+            self.reset_context(status_key=error[0], error_code=error[1])
+        return ok and self.state.consultation is current
+
     async def inspect_server_conflict(self) -> ClinicalViewState:
         """Fetch latest server note for comparison while preserving unsaved local draft."""
         current = self.state.consultation
-        if current is None:
+        if current is None or not await self._verified(current):
             return self.state
         try:
             server_view = await self.client.get_consultation(current.consultation_id)
@@ -276,7 +251,7 @@ class ClinicalPresenter:
     async def save_draft(self, note: str) -> ClinicalViewState:
         """Save edited draft note using ``If-Match``; preserve text and flag conflict on stale."""
         current = self.state.consultation
-        if current is None:
+        if current is None or not await self._verified(current):
             return self.state
         try:
             receipt = await self.client.save_note(current.consultation_id, note, current.version)
@@ -311,6 +286,7 @@ class ClinicalPresenter:
             or self.state.dirty
             or self.state.stale_conflict
             or self.state.local_note != current.note
+            or not await self._verified(current)
         ):
             return self.state
         try:
@@ -370,7 +346,7 @@ class ClinicalPresenter:
     async def issue_prescription(self) -> ClinicalViewState:
         """Submit the ordered prescription items for the active consultation."""
         current = self.state.consultation
-        if current is None:
+        if current is None or not await self._verified(current):
             return self.state
         try:
             receipt = await self.client.issue_prescription(
@@ -392,6 +368,9 @@ class ClinicalPresenter:
         self, entry_id: UUID, reason: str, replacement_content: str
     ) -> ClinicalViewState:
         """Append an immutable correction and immediately reload the entry history."""
+        current = self.state.consultation
+        if current and not await self._verified(current):
+            return self.state
         try:
             receipt = await self.client.amend_entry(entry_id, reason, replacement_content)
             history_detail = await self.client.get_corrections(entry_id)
@@ -478,6 +457,9 @@ class ClinicalPresenter:
         """Refetch consultation without overwriting unsaved local draft text."""
         if not self.state.dirty:
             return await self.load_consultation(consultation_id)
+        current = self.state.consultation
+        if current is None or not await self._verified(current):
+            return self.state
         try:
             remote = await self.client.get_consultation(consultation_id)
         except ClinicError as exc:

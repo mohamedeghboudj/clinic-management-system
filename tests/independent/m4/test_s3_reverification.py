@@ -95,7 +95,10 @@ def test_expiry_blocks_inflight_success_after_two_unauthenticated_replies(
             panel.reload()
             panel.reload()
             host.jobs.drain()
-            statuses = [call.status for call in api.clinic.calls if call.path == path]
+            # Each reload now verifies assignment before fetching the protected note.
+            context = f"/api/v1/appointments/{APPOINTMENT}/context"
+            statuses = [call.status for call in api.clinic.calls if call.path == context]
+            assert api.clinic.calls[-1].path == context
             assert statuses[-2:] == [401, 401]
             assert host.expirations == 1
             _assert_empty(panel.state)

@@ -190,7 +190,7 @@ class _ClinicalBridge:
             err = self.forced_str_error
             self.forced_str_error = None
             raise RuntimeError(err)
-        if self.forced_next_error is not None:
+        if self.forced_next_error is not None and method != "GET":
             exc = self.forced_next_error
             self.forced_next_error = None
             raise exc

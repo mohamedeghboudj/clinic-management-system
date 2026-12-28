@@ -14,6 +14,7 @@ from clinic_management.application.contracts.visit import (
     ConsultationView,
 )
 from clinic_management.desktop.clients.clinical import ClinicalApiClient, JsonTransport
+from clinic_management.desktop.clients.references import ReferenceClient
 from clinic_management.desktop.panels._clinical_actions import (
     fetch_patient_lists,
     verify_and_fetch_visit_lists,
@@ -32,7 +33,6 @@ from clinic_management.desktop.panels._clinical_dispatch import (
 )
 from clinic_management.desktop.panels._clinical_helpers import SelectionLike
 from clinic_management.desktop.panels._clinical_verification import (
-    _FallbackReferenceClient,
     map_visit_verification_error,
     verified_load_consultation,
     verified_start_and_reload,
@@ -88,7 +88,7 @@ class _FakeTransport:
         self.calls.append((method, path, body, query, key, version))
         if self.fail_denied:
             raise PermissionDeniedError(code="ACCESS_DENIED", message_key="clinical.denied")
-        if self.fail_next_conflict:
+        if self.fail_next_conflict and method != "GET":
             self.fail_next_conflict = False
             raise ConflictError(code="STALE_VERSION", message_key="clinical.version_stale")
         if method == "GET":
@@ -449,7 +449,7 @@ def test_visit_verification_edges_headless() -> None:
         """Exercise reference validation failures, stale drops and ID mismatches."""
         payload = {"appointment_id": str(UUID(int=0))}
         req = lambda *_a, **_k: asyncio.sleep(0, result=payload)  # noqa: E731
-        fb = _FallbackReferenceClient(cast("JsonTransport", SimpleNamespace(request=req)))
+        fb = ReferenceClient(cast("JsonTransport", SimpleNamespace(request=req)))
         try:
             await fb.require_visit(
                 patient_id=PATIENT_ID, appointment_id=APPT_ID, consultation_id=None

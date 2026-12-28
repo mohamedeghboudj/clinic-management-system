@@ -280,6 +280,7 @@ def test_shared_factory_lifecycle_when_shell_contracts_present(api: Api, tk_root
         ScopedJobs,
         SessionHost,
     )
+
     from clinic_management.desktop.contracts import (  # type: ignore[import-not-found, unused-ignore]
         ActiveSession,
     )
@@ -332,3 +333,29 @@ def test_shared_factory_lifecycle_when_shell_contracts_present(api: Api, tk_root
     finally:
         panel.close()
         container.destroy()
+
+
+def test_revoked_visit_cannot_save_or_keep_note() -> None:
+    """Revoke assignment after loading and stop the save at the reference lookup."""
+    from clinic_management.desktop.clients.clinical import ClinicalApiClient
+    from clinic_management.desktop.presenters.clinical import ClinicalPresenter
+    from tests.unit.desktop.test_clinical_desktop import (
+        APPT_ID,
+        PATIENT_ID,
+        _FakeTransport,
+        _ViewSpy,
+    )
+
+    async def run() -> None:
+        """Load the original visit then deny its next context read."""
+        transport = _FakeTransport()
+        presenter = ClinicalPresenter(client=ClinicalApiClient(transport), view=_ViewSpy())
+        await presenter.start_consultation(APPT_ID, "Draft", patient_id=PATIENT_ID)
+        assert presenter.state.consultation
+        transport.fail_denied = True
+        state = await presenter.save_draft("Changed")
+        assert transport.calls[-1][:2] == ("GET", f"/appointments/{APPT_ID}/context")
+        assert state.error_code == "ACCESS_DENIED"
+        assert not state.local_note and state.consultation is None
+
+    asyncio.run(run())
