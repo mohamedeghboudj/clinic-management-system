@@ -45,9 +45,12 @@ def test_visit_binds_unique_routes_and_shared_connection() -> None:
     assert visit._policy(tx, actor.clinic_id).grants == ()
     routes = list(bundle.routes(Mock()))
     pairs = {(route.method, route.path) for route in routes}
-    assert len(routes) == len(pairs) == 25
+    assert len(routes) == len(pairs) == 28
     assert {
         ("GET", "/api/v1/me"),
+        ("GET", "/api/v1/appointments/{appointment_id}/context"),
+        ("GET", "/api/v1/consultations/{consultation_id}/billing-context"),
+        ("GET", "/api/v1/invoices/{invoice_id}/payments"),
         ("POST", "/api/v1/appointments"),
         ("POST", "/api/v1/consultations"),
         ("POST", "/api/v1/invoices"),
