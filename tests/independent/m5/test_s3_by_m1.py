@@ -1,14 +1,15 @@
 """Independent cashier acceptance against the panel, HTTP client and billing workflow."""
 
+from dataclasses import replace
 from decimal import Decimal
 from tkinter import messagebox
 from typing import cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
 from clinic_management.desktop.panels.billing import CashierPanel
-from clinic_management.domain.access.enums import Permission
+from clinic_management.domain.access.enums import Permission, Role
 from tests.unit.desktop.cashier_support import (
     DUE,
     SERVICES,
@@ -165,3 +166,35 @@ def test_rejection_is_atomic(monkeypatch: pytest.MonkeyPatch, scenario: str) -> 
     panel.pay(Decimal("1000.01" if scenario == "excess" else "400"), "CASH")
     host.jobs.drain()
     assert _effects(wire) == (0, 2, 2, 2)
+
+
+def test_distinct_manager_reopens_and_corrects_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Share only the synthetic server between cashier and manager, then check the ledger."""
+    wire = Transport(
+        permissions=(Permission.BILLING_READ, Permission.BILLING_WRITE, Permission.PAYMENT_RECORD)
+    )
+    cashier, host, invoice = _issued(monkeypatch, wire)
+    cashier.pay(Decimal("400"), "CASH")
+    host.jobs.drain()
+    assert not _enabled(cashier, "reverse")
+    host.sign_out()
+    assert wire.actor
+    manager = replace(
+        wire.actor,
+        account_id=uuid4(),
+        membership_id=uuid4(),
+        staff_id=uuid4(),
+        roles=frozenset({Role.MANAGER}),
+    )
+    peer = Host(Session(manager, wire.client(actor=manager)), Selection(invoice_id=invoice))
+    panel = mount_cashier(fake_widgets(monkeypatch), peer)
+    peer.jobs.drain()
+    assert _enabled(panel, "reverse") and not _enabled(panel, "pay")
+    payment = UUID(panel._form.inputs["receipt"].get())
+    panel.reverse(payment, Decimal("100"), "Correction")
+    peer.jobs.drain()
+    panel.reverse(payment, Decimal("300.01"), "Excess")
+    peer.jobs.drain()
+    assert len(wire.state.reversals) == len(wire.state.payments) == 1
+    reopened, _ = _open(monkeypatch, wire, Selection(invoice_id=invoice))
+    assert reopened._model.presentation and reopened._model.presentation.outstanding == "700.00 DZD"
