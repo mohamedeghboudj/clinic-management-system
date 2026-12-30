@@ -33,12 +33,15 @@ from clinic_management.domain.shared.time_slot import TimeSlot
 class SchedulingResourcesReader(Protocol):
     """Read-only scheduling lookups for doctor resources and calendar exceptions."""
 
-    def list_doctors(self, clinic_id: UUID, page: PageRequest) -> Page[BookingResource]:
+    def list_doctors(
+        self, clinic_id: UUID, page: PageRequest, *, staff_id: UUID | None = None
+    ) -> Page[BookingResource]:
         """Return a paginated list of active doctors in the clinic.
 
         Args:
             clinic_id: Owning clinic identifier.
             page: Bounded pagination parameters.
+            staff_id: Limit the projection to this assigned clinician if supplied.
 
         Returns:
             A page of active doctor ``BookingResource`` projections.
