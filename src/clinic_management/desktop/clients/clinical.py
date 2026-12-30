@@ -94,6 +94,11 @@ class ClinicalApiClient:
         self._transport = transport
         self._new_key = new_key
 
+    @property
+    def transport(self) -> JsonTransport:
+        """Expose underlying clinic-scoped HTTP transport."""
+        return self._transport
+
     async def start_consultation(
         self, appointment_id: UUID, note: str, *, key: UUID | None = None
     ) -> CommandReceipt:
