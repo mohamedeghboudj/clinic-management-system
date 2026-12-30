@@ -41,9 +41,25 @@ The six new cases use real Tk and production panel factories with a disconnected
 | Isolated PostgreSQL | Both [platform](../../../supabase/tests/platform.sql) and [payment atomicity](../../../supabase/tests/payment_atomicity.sql) SQL checks passed on the test project. Zero clinic rows before and after rollback. | SQL assertions alone do not cover separate Python connections or a restore. |
 | Extracted Windows preview | Fresh extraction and smoke launch exited 0. SHA-256 `9A76DDABA0C5C71998A91E700F8F16E6FCD4A2121308E84CF075A4FEF4F27B1D`. Runtime sources, packaging and public defaults matched the candidate. | Existing preview built from the same source tree. Build a fresh archive from accepted main and check it on a clean workstation. |
 
+## Separate PostgreSQL run on f5e30d9
+
+All seven cases passed on 30 December in 132.82 seconds against the separate Supabase test project with project Conda Python 3.14.10. The offline suite passed 1,203 tests. The seven skipped there passed in this separate run, giving 1,210 distinct passing cases across two profiles. Coverage of 96.86% applies to the offline run only.
+
+The test process used verified TLS with separate application, dispatcher and fixture logins. It used temporary synthetic subjects and a fresh test clinic. Run this only with the isolated profile from the [test setup](../../runbooks/synthetic-clinic.md).
+
+| Test file | Passed | Behavior exercised |
+| --- | --- | --- |
+| `tests/integration/test_platform_postgres.py` | 1 | Concurrent command, single committed payment, WebSocket hint and receipt |
+| `tests/independent/m5/test_sprint2_postgres_payment.py` | 1 | Two sessions, one command and one set of side effects |
+| `tests/integration/test_billing_workflow_postgres.py` | 3 | Recovery, reversal rollback, cross-clinic isolation and competing reversals |
+| `tests/integration/test_scheduling_postgres_races.py` | 1 | Doctor and room overlap, adjacent slots and stale edits |
+| `tests/integration/test_connected_visit.py` | 1 | Loopback Python HTTP service, remote PostgreSQL, synthetic tokens, access denial, completed visit and 600 DZD outstanding |
+
+After cleanup, the test database had no clinics, people, Auth subjects, patients, appointments, consultations, invoices, payments, receipts, audit entries or outbox events. Temporary login roles and policies were removed. The four migrations and both service roles remained. This run did not exercise hosted sign-in or restore a backup.
+
 ## Release evidence still required
 
-- Run the [isolated database profile](../../runbooks/synthetic-clinic.md) on a disposable target. Seven local skips cover one independent payment test, three billing workflow cases, one connected visit, one platform case and one scheduling race. Include both `tests/integration` and `tests/independent/m5/test_sprint2_postgres_payment.py`. Record zero skips.
+- Repeat the isolated checks on the final accepted revision with a fresh fixture. Include both `tests/integration` and `tests/independent/m5/test_sprint2_postgres_payment.py`. Record zero database skips.
 - Follow [S1–S8](../../requirements.md) on one [Windows build](../../../packaging/README.md) across two workstations. Verify permission denials, revocation, conflicting bookings, preserved clinical history, payment reconciliation, reconnect, accessibility, clean install and rollback.
 - Record the first hosted scheduling read separately, at least 30 warm reads, failures and nearest-rank p50 and p95. Keep measurements separate from synthetic timing tests.
 - Rehearse [isolated restoration](../../runbooks/release-recovery.md). Record elapsed time, data gap, restored permissions, history, ledger, audit, receipts and outbox. Compare the original and restored balances.
