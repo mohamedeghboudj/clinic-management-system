@@ -9,10 +9,14 @@ from aiohttp import web
 
 from clinic_management.api.platform import CORRELATION, PRINCIPAL
 from clinic_management.bootstrap import visit
-from clinic_management.domain.access.enums import Permission
+from clinic_management.domain.access.enums import AccessScope, Permission, Role
+from clinic_management.domain.access.grants import RoleGrant
 from clinic_management.domain.access.policy import AccessPolicy, ResourceContext
 from clinic_management.infrastructure.persistence.access import PostgresAccessRepository
-from clinic_management.infrastructure.persistence.people import PostgresPatientRepository
+from clinic_management.infrastructure.persistence.people import (
+    PostgresPatientRepository,
+    PostgresStaffRepository,
+)
 from clinic_management.infrastructure.persistence.receipts import receipt_from
 from clinic_management.infrastructure.persistence.scheduling_repo import (
     PostgresAppointmentRepository,
@@ -88,6 +92,7 @@ def test_current_policy_and_visibility_recheck_access() -> None:
         ) as grants,
         patch.object(PostgresPatientRepository, "get") as patient,
         patch.object(PostgresAppointmentRepository, "get") as appointment,
+        patch.object(PostgresStaffRepository, "get_doctor", return_value=None) as doctor,
     ):
         policy.require(actor, Permission.PATIENT_READ, scope)
         assert policy.allowed_fields(actor, Permission.PATIENT_READ, scope) == {"display_name"}
@@ -99,7 +104,21 @@ def test_current_policy_and_visibility_recheck_access() -> None:
         assert not bundle.visible(actor, "PATIENT_REGISTERED", entity)
         appointment.return_value = None
         assert not bundle.visible(actor, "BookingWorkflow.book", entity)
-        appointment.return_value = Mock(patient_id=entity)
+        appointment.return_value = Mock(patient_id=entity, doctor_id=uuid4())
+        assert not bundle.visible(actor, "APPOINTMENT_BOOKED", entity)
+        doctor.return_value = Mock(active=True, staff_id=actor.staff_id)
+        grants.return_value = AccessPolicy(
+            grants=(
+                RoleGrant(
+                    role=Role.SECRETARY,
+                    permission=Permission.APPOINTMENT_READ,
+                    scope=AccessScope.ASSIGNED,
+                    fields=frozenset(),
+                ),
+            )
+        )
+        assert bundle.visible(actor, "APPOINTMENT_BOOKED", entity)
+        doctor.return_value = Mock(active=True, staff_id=uuid4())
         assert not bundle.visible(actor, "APPOINTMENT_BOOKED", entity)
         assert not bundle.visible(actor, "UNKNOWN", entity)
         runtime.session.assert_called_with(actor.clinic_id)

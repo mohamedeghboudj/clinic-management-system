@@ -37,6 +37,7 @@ from clinic_management.domain.scheduling.appointment import Appointment
 from clinic_management.domain.shared.errors import (
     ConcurrencyError,
     NotFoundError,
+    PermissionDeniedError,
     ValidationError,
 )
 from clinic_management.domain.shared.events import DomainEvent
@@ -316,15 +317,21 @@ class BookingService(BookingWorkflow):
         self, principal: Principal, *, doctor_id: UUID, day: date, page: PageRequest
     ) -> Page[AppointmentSummary]:
         """Read the permitted schedule for a clinic-local date."""
-        authorize_scheduling(self._policy, principal, Permission.APPOINTMENT_READ)
+        staff_id = self._read_scope(principal)
         with self._transactions(clinic_id=principal.clinic_id) as tx:
+            if staff_id is not None:
+                doctor = tx.staff.get_doctor(principal.clinic_id, doctor_id)
+                if not doctor or not doctor.active or doctor.staff_id != staff_id:
+                    raise PermissionDeniedError(
+                        code="ACCESS_DENIED", message_key="scheduling.access_denied"
+                    )
             return tx.appointments.list_for_doctor(principal.clinic_id, doctor_id, day, page)
 
     def resources(
         self, principal: Principal, *, kind: Literal["doctor", "room"], page: PageRequest
     ) -> Page[BookingResource]:
         """List permitted scheduling choices with stable identifiers."""
-        authorize_scheduling(self._policy, principal, Permission.APPOINTMENT_READ)
+        staff_id = self._read_scope(principal)
         if kind not in {"doctor", "room"}:
             raise ValidationError(
                 code="INVALID_VALUE",
@@ -333,6 +340,8 @@ class BookingService(BookingWorkflow):
             )
         with self._transactions(clinic_id=principal.clinic_id) as tx:
             if kind == "room":
+                if staff_id is not None:
+                    return Page(items=(), next_cursor=None)
                 room_page = tx.rooms.list_active(principal.clinic_id, page)
                 return Page(
                     items=tuple(
@@ -344,7 +353,24 @@ class BookingService(BookingWorkflow):
             reader = self._reader_for(tx)
             if reader is None:
                 return Page(items=(), next_cursor=None)
-            return reader.list_doctors(principal.clinic_id, page)
+            return reader.list_doctors(principal.clinic_id, page, staff_id=staff_id)
+
+    def _read_scope(self, principal: Principal) -> UUID | None:
+        """Return a mandatory staff filter unless clinic-wide access was granted."""
+        try:
+            authorize_scheduling(self._policy, principal, Permission.APPOINTMENT_READ)
+        except PermissionDeniedError:
+            staff_id = principal.staff_id
+            if staff_id is None:
+                raise
+            authorize_scheduling(
+                self._policy,
+                principal,
+                Permission.APPOINTMENT_READ,
+                assigned_staff_ids=frozenset({staff_id}),
+            )
+            return staff_id
+        return None
 
     def _run_transition(
         self,
