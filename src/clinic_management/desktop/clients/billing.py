@@ -171,6 +171,18 @@ class BillingClient:
         Raises:
             DependencyUnavailableError: If the retry budget is invalid.
         """
+        receipt = await self.command_status(key, attempts=attempts)
+        if receipt is not None:
+            return RecoveryResult(
+                state=RecoveryState.COMPLETED,
+                receipt=receipt,
+                summary=await self.summary(invoice_id),
+                balance=await self.balance(invoice_id),
+            )
+        return RecoveryResult(state=RecoveryState.UNKNOWN, receipt=None, summary=None, balance=None)
+
+    async def command_status(self, key: UUID, *, attempts: int = 3) -> CommandReceipt | None:
+        """Look up the original receipt within the existing bounded recovery budget."""
         if type(attempts) is not int or not 1 <= attempts <= 3:
             raise DependencyUnavailableError(
                 code="DEPENDENCY_UNAVAILABLE",
@@ -182,22 +194,11 @@ class BillingClient:
             except NotFoundError:
                 continue
             if receipt:
-                parsed_receipt = _receipt_from_wire(receipt)
-                return RecoveryResult(
-                    state=RecoveryState.COMPLETED,
-                    receipt=parsed_receipt,
-                    summary=await self.summary(invoice_id),
-                    balance=await self.balance(invoice_id),
-                )
-        return RecoveryResult(
-            state=RecoveryState.UNKNOWN,
-            receipt=None,
-            summary=None,
-            balance=None,
-        )
+                return decode_receipt(receipt)
+        return None
 
 
-def _receipt_from_wire(value: Mapping[str, object]) -> CommandReceipt:
+def decode_receipt(value: Mapping[str, object]) -> CommandReceipt:
     """Decode a command receipt returned by the shared status route."""
     try:
         return CommandReceipt(
